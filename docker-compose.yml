@@ -1,0 +1,67 @@
+# A Stars@Home network on one machine, for trying things out.
+#
+#   docker compose build                    # the first build compiles MESA
+#   docker compose run --rm first found --name my-test --min-grid-size 6
+#   docker compose up -d                    # the founding node and one more
+#   docker compose up -d --scale node=4     # more nodes
+#   docker compose exec first starsathome-node join-code
+#
+# `found` writes the network's rules into the first node's volume; it is
+# done once. The last command prints the join code, which is all that a
+# requester (`starsathome join CODE`) or a volunteer on any other machine
+# (docs/VOLUNTEERS.md) needs. No ports are published: nodes reach each other
+# by hole punching, through relay servers when that fails.
+#
+# `first` is an ordinary node. The only thing special about it here is that
+# it writes its join code where the other nodes of this file can read it.
+#
+# To skip downloading MESA during the build, put mesa-26.04.1.zip and
+# mesasdk-x86_64-linux-26.6.1.tar.gz in a directory and name it in
+# MESA_DIST_DIR (see .env.example).
+
+x-node: &node
+  image: starsathome-node
+  build:
+    context: .
+    dockerfile: docker/node/Dockerfile
+    additional_contexts:
+      dist: "${MESA_DIST_DIR:-./docker/node/empty-dist}"
+  restart: unless-stopped
+
+x-settings: &settings
+  STARSATHOME_THREADS: "${STARSATHOME_THREADS:-4}"
+  STARSATHOME_STORAGE_GB: "${STARSATHOME_STORAGE_GB:-50}"
+  STARSATHOME_ACCOUNT: "${STARSATHOME_ACCOUNT:-}"
+  STARSATHOME_RELAY: "${STARSATHOME_RELAY:-default}"
+
+services:
+  first:
+    <<: *node
+    environment:
+      <<: *settings
+      STARSATHOME_NAME: "${STARSATHOME_NAME:-anonymous}-first"
+      STARSATHOME_SHARE_JOIN_CODE: /srv/starsathome/join-code
+    volumes:
+      - first-data:/var/lib/starsathome
+      - mesa-caches:/var/lib/starsathome/caches
+      - join-code:/srv/starsathome
+
+  node:
+    <<: *node
+    depends_on:
+      - first
+    environment:
+      <<: *settings
+      STARSATHOME_NAME: "${STARSATHOME_NAME:-anonymous}"
+      STARSATHOME_JOIN_FILE: /srv/starsathome/join-code
+    # Nodes on one machine share MESA's caches; each replica keeps its own
+    # device key, ledger and stored results in its own anonymous volume.
+    volumes:
+      - /var/lib/starsathome
+      - mesa-caches:/var/lib/starsathome/caches
+      - join-code:/srv/starsathome:ro
+
+volumes:
+  first-data:
+  mesa-caches:
+  join-code:

@@ -1,0 +1,14 @@
+# likely to be permanent
+.*
+!.gitignore
+/docker/node/empty-dist/*
+!/docker/node/empty-dist/.gitkeep
+/node/target/
+
+# temp to make min version
+docs/
+examples/
+sidequest/
+slurm/
+tests/
+*.md

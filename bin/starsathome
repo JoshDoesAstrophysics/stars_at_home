@@ -1,0 +1,10 @@
+#!/bin/bash
+# Run the requester tool straight from this repository, without installing
+# it. Link this file into a directory on your PATH:
+#
+#   ln -s "$PWD/bin/starsathome" ~/.local/bin/starsathome
+#
+# The tool also needs the starsathome-node program on your PATH (or named in
+# STARSATHOME_NODE); see docs/QUICKSTART.md.
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$here/../client${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m starsathome "$@"

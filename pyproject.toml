@@ -1,0 +1,44 @@
+# One `pip install .` gives a requester both halves of the tool: the Python
+# command line (client/starsathome) and the starsathome-node program it uses
+# to talk to the network (node/, Rust). Building needs a Rust toolchain.
+[build-system]
+requires = ["setuptools>=68", "setuptools-rust>=1.9"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "starsathome"
+version = "0.3.0"
+description = "Requester tool for Stars@Home, a volunteer computing network for MESA stellar models"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+starsathome = "starsathome.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["client"]
+
+[[tool.setuptools-rust.bins]]
+target = "starsathome-node"
+path = "node/Cargo.toml"
+strip = "All"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The tests run the tool from the source tree and the node from node/target.
+pythonpath = ["client"]
+addopts = "-q -m 'not mesa'"
+markers = [
+    "mesa: runs the real MESA executable (set STARSATHOME_TEST_RUNTIME to a runtime tree)",
+]
+
+[tool.ruff]
+line-length = 110
+src = ["client", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
