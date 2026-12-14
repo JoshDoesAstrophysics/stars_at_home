@@ -1,4 +1,3 @@
-```markdown
 # Quick Start
 
 Download it:
