@@ -1,0 +1,20 @@
+# A small grid for trying a network out: 8 models, a couple of minutes each.
+# (A real network refuses batches this small; a test network founded with
+# `--min-grid-size 6` accepts it.)
+#
+#   starsathome preview examples/zams_grid/grid.toml --show-inlist 0
+#   starsathome submit  examples/zams_grid/grid.toml
+
+name = "zams-demo"
+description = "Pre-MS to ZAMS for a few masses and metallicities"
+inlist = "inlist_project"
+max_wall_minutes = 30
+
+[[axis]]
+controls.initial_mass = [0.8, 1.0, 1.5, 2.0]
+
+# Controls on one axis vary together: the opacity tables follow the
+# metallicity.
+[[axis]]
+controls.initial_z = [0.01, 0.02]
+kap.Zbase          = [0.01, 0.02]

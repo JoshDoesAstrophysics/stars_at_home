@@ -1,0 +1,25 @@
+! An ordinary MESA inlist: evolve a pre-main-sequence model to the zero-age
+! main sequence. The batch file next to it varies mass and metallicity.
+
+&star_job
+   create_pre_main_sequence_model = .true.
+/
+
+&kap
+   use_Type2_opacities = .true.
+   Zbase = 0.02d0
+/
+
+&controls
+   initial_mass = 1.0d0
+   initial_z = 0.02d0
+   mixing_length_alpha = 1.9d0
+
+   ! stop when nuclear burning supplies nearly all the luminosity
+   stop_near_zams = .true.
+   Lnuc_div_L_zams_limit = 0.99d0
+   max_model_number = 2000
+
+   profile_interval = 100
+   terminal_interval = 10
+/

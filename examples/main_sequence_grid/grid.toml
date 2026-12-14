@@ -1,0 +1,27 @@
+# A grid of the size this project is meant for: 13 masses x 4 metallicities
+# x 2 overshoot strengths = 104 models, each from the pre-main sequence to
+# core hydrogen exhaustion. Every model is computed by two different
+# volunteers and accepted only when their outputs match.
+#
+#   starsathome preview examples/main_sequence_grid/grid.toml
+
+name = "fgk-main-sequence"
+description = "Main sequence for FGK stars with two overshoot strengths"
+inlist = "inlist"
+max_wall_minutes = 180
+replication = 2
+# Each star is handed on to another volunteer every 400 steps, so nobody
+# has to run a whole one and an interrupted one loses little.
+checkpoint_every = 400
+
+[[axis]]
+controls.initial_mass = { linspace = [0.8, 1.4, 13] }
+
+[[axis]]
+controls.initial_z = [0.006, 0.010, 0.014, 0.020]
+kap.Zbase          = [0.006, 0.010, 0.014, 0.020]
+
+[[axis]]
+# Array elements need quotes around the control name.
+controls."overshoot_f(1)"  = [0.008, 0.016]
+controls."overshoot_f0(1)" = [0.0025, 0.005]

@@ -1,0 +1,36 @@
+&star_job
+   create_pre_main_sequence_model = .true.
+   change_initial_net = .true.
+   new_net_name = 'pp_and_cno_extras.net'
+/
+
+&kap
+   use_Type2_opacities = .true.
+   kap_file_prefix = 'a09'
+   Zbase = 0.014d0
+/
+
+&controls
+   initial_mass = 1.0d0
+   initial_z = 0.014d0
+
+   MLT_option = 'Henyey'
+   mixing_length_alpha = 1.9d0
+   use_Ledoux_criterion = .true.
+   alpha_semiconvection = 0.1d0
+
+   ! exponential overshoot from every convective boundary
+   overshoot_scheme(1) = 'exponential'
+   overshoot_zone_type(1) = 'any'
+   overshoot_zone_loc(1) = 'any'
+   overshoot_bdy_loc(1) = 'any'
+   overshoot_f(1) = 0.016d0
+   overshoot_f0(1) = 0.005d0
+
+   ! stop when the centre runs out of hydrogen
+   xa_central_lower_limit_species(1) = 'h1'
+   xa_central_lower_limit(1) = 1d-4
+   max_age = 1.4d10
+
+   profile_interval = 200
+/
