@@ -1,15 +1,4 @@
-//! Keys, signatures and hashes.
-//!
-//! There are two kinds of Ed25519 key. An **account** key is a person's
-//! credential: it can be carried to any machine, and all it ever signs is
-//! permission for a device to act for the account. A **device** key belongs
-//! to one node or one installation of the requester tool, never leaves it,
-//! and signs that device's events.
-//!
-//! An event's id is a SHA-256 over a domain tag, the author's public key and
-//! the exact payload text; the signature is made over that id. Nothing is
-//! ever re-serialised before hashing, so two implementations cannot disagree
-//! about what was signed.
+//! Ed25519 keys, signatures and SHA-256 event ids.
 
 use anyhow::{bail, Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -23,7 +12,6 @@ pub type PubKey = [u8; 32];
 const EVENT_DOMAIN: &[u8] = b"starsathome-event-v1\0";
 const DEVICE_DOMAIN: &[u8] = b"starsathome-device-v1\0";
 const RECORD_DOMAIN: &[u8] = b"starsathome-node-v1\0";
-/// What an account credential looks like when written down.
 pub const CREDENTIAL_PREFIX: &str = "sah_";
 
 pub fn sha256(parts: &[&[u8]]) -> Id {
@@ -43,7 +31,7 @@ pub fn device_message(net_id: &str, device: &PubKey) -> Id {
     sha256(&[DEVICE_DOMAIN, net_id.as_bytes(), b"\0", device])
 }
 
-/// What a node signs when it tells peers where it is and how much it stores.
+/// What a node signs when announcing where it is and how much it stores.
 pub fn record_id(author: &PubKey, payload: &str) -> Id {
     sha256(&[RECORD_DOMAIN, author, payload.as_bytes()])
 }
@@ -72,9 +60,7 @@ pub struct Keypair {
 impl Keypair {
     pub fn generate() -> Result<Self> {
         let mut seed = [0u8; 32];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut seed))
-            .context("reading /dev/urandom")?;
+        std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)).context("reading /dev/urandom")?;
         Ok(Self::from_seed(seed))
     }
 
@@ -98,8 +84,7 @@ impl Keypair {
         self.key.sign(message).to_bytes()
     }
 
-    /// The account credential: `sah_` and the seed in hex. Whoever has it
-    /// is the account.
+    /// `sah_` plus the seed in hex; whoever holds it is the account.
     pub fn credential(&self) -> String {
         format!("{CREDENTIAL_PREFIX}{}", hex::encode(self.key.to_bytes()))
     }
@@ -112,13 +97,11 @@ impl Keypair {
         }
     }
 
-    /// Permission for `device` to act for this account.
     pub fn certify(&self, net_id: &str, device: &PubKey) -> String {
         hex::encode(self.sign(&device_message(net_id, device)))
     }
 
-    /// A key file is the 32-byte seed in hex (an account's may carry the
-    /// credential prefix), readable only by its owner.
+    /// A key file is the 32-byte seed in hex; an account's may carry the credential prefix.
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading key file {}", path.display()))?;
         let text = text.trim();
@@ -130,12 +113,7 @@ impl Keypair {
 
     pub fn save_new(&self, path: &Path) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("creating key file {}", path.display()))?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).with_context(|| format!("creating key file {}", path.display()))?;
         writeln!(file, "{}", hex::encode(self.key.to_bytes()))?;
         file.sync_all()?;
         Ok(())
@@ -164,7 +142,6 @@ mod tests {
         assert!(verify(&key.public(), &id, &sig));
         assert!(!verify(&other.public(), &id, &sig));
         assert!(!verify(&key.public(), &event_id(&key.public(), "{\"x\":2}"), &sig));
-        // The author is part of the id, so an event cannot be re-attributed.
         assert_ne!(id, event_id(&other.public(), "{\"x\":1}"));
     }
 

@@ -10,10 +10,7 @@ from .engine import EngineError
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="starsathome",
-        description="Submit large grids of MESA models to a Stars@Home volunteer network.",
-    )
+    parser = argparse.ArgumentParser(prog="starsathome", description="Submit large grids of MESA models to a Stars@Home volunteer network.")
     parser.add_argument("--version", action="version", version=f"starsathome {__version__}")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
@@ -49,8 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("batch")
     p.add_argument("--out", "-o", help="output directory (default: starsathome-BATCH)")
     p.add_argument("--keep-archives", action="store_true", help="keep the downloaded .tar.gz files too")
-    p.add_argument("--keep", action="store_true",
-                   help="leave the results on the network after collecting all of them")
+    p.add_argument("--keep", action="store_true", help="leave the results on the network after collecting all of them")
     p = command("cancel", "cancel the unfinished models of a batch")
     p.add_argument("batch")
     p = command("release", "tell the network it may delete a batch's results")

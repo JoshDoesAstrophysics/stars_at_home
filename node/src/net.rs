@@ -1,13 +1,4 @@
-//! How nodes reach each other: QUIC connections between Ed25519 identities.
-//!
-//! A device's signing key is also its network identity, so a connection to a
-//! peer is encrypted and proves who is at the other end. Nodes behind home
-//! routers reach each other by hole punching, helped by a relay server that
-//! both can reach; if that fails the (still encrypted) traffic goes through
-//! the relay. Nothing needs a port to be opened.
-//!
-//! On top of a connection the protocol is one request and one reply per
-//! stream: a length-prefixed JSON message, optionally followed by raw bytes.
+//! QUIC connections between Ed25519 node identities, and the one-request-one-reply wire protocol on top.
 
 use crate::crypto::PubKey;
 use crate::event::Envelope;
@@ -27,18 +18,15 @@ use tokio::io::AsyncReadExt;
 pub const ALPN: &[u8] = b"starsathome/1";
 const MAX_FRAME: usize = 32 << 20;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// After a failed connection the peer is not tried again for this long.
 const GIVE_UP_FOR: Duration = Duration::from_secs(15);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Which relay servers help nodes find each other.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Relay {
     /// The public relays and address lookup run by the iroh project.
     Public,
-    /// None: peers must be reachable at the addresses in their join codes.
+    /// No relay: peers must be reachable at the addresses in their join codes.
     Disabled,
-    /// One relay server of your own.
     Custom(String),
 }
 
@@ -58,8 +46,7 @@ impl Relay {
 pub enum Request {
     /// The rules of the network the peer belongs to.
     Genesis,
-    /// "Here is how much I have of each author, and the nodes I know; send
-    /// me what I lack."
+    /// Our heads per author and the nodes we know; the reply carries what we lack.
     Sync {
         net: String,
         heads: HashMap<String, u64>,
@@ -133,7 +120,7 @@ pub async fn write_frame<T: Serialize>(send: &mut SendStream, message: &T) -> Re
     Ok(())
 }
 
-/// Copy exactly `size` bytes from a stream into a new file.
+/// Copy exactly `size` bytes into a new file, removing it on a short transfer.
 pub async fn receive_file(recv: &mut RecvStream, size: u64, dest: &Path) -> Result<()> {
     let mut file = tokio::fs::File::create(dest).await?;
     let copied = tokio::io::copy(&mut recv.take(size), &mut file).await?;
@@ -172,14 +159,9 @@ pub struct Net {
 }
 
 impl Net {
-    /// Open this device's endpoint. `bind` fixes the UDP address; without it
-    /// the system chooses a port. Only nodes `accept` connections.
+    /// `bind` fixes the UDP address (default: system-chosen port); only nodes `accept` connections.
     pub async fn bind(seed: [u8; 32], bind: Option<SocketAddr>, relay: &Relay, accept: bool) -> Result<Net> {
-        let transport = QuicTransportConfig::builder()
-            .max_idle_timeout(Some(Duration::from_secs(60).try_into()?))
-            .keep_alive_interval(Duration::from_secs(15))
-            .max_concurrent_bidi_streams(VarInt::from_u32(256))
-            .build();
+        let transport = QuicTransportConfig::builder().max_idle_timeout(Some(Duration::from_secs(60).try_into()?)).keep_alive_interval(Duration::from_secs(15)).max_concurrent_bidi_streams(VarInt::from_u32(256)).build();
         let mut builder = match relay {
             Relay::Public => Endpoint::builder(presets::N0),
             Relay::Disabled => Endpoint::builder(presets::Minimal),
@@ -198,31 +180,22 @@ impl Net {
         let endpoint = builder.bind().await.map_err(|e| anyhow!("cannot open the network endpoint: {e}"))?;
         let memory = MemoryLookup::new();
         endpoint.address_lookup().map_err(|e| anyhow!("{e}"))?.add(memory.clone());
-        Ok(Net {
-            endpoint,
-            memory,
-            connections: Mutex::new(HashMap::new()),
-            unreachable: Mutex::new(HashMap::new()),
-            relay: relay.clone(),
-        })
+        Ok(Net { endpoint, memory, connections: Mutex::new(HashMap::new()), unreachable: Mutex::new(HashMap::new()), relay: relay.clone() })
     }
 
     pub fn id(&self) -> PubKey {
         *self.endpoint.id().as_bytes()
     }
 
-    /// Wait until a relay knows us (so that peers behind routers can reach
-    /// us), but not for ever: without internet access there is none.
+    /// Wait up to `limit` for a relay to know us; without internet access there is none.
     pub async fn wait_online(&self, limit: Duration) -> bool {
         self.relay == Relay::Disabled || tokio::time::timeout(limit, self.endpoint.online()).await.is_ok()
     }
 
-    /// Our own address, for join codes and node records.
     pub fn address(&self) -> String {
         EndpointTicket::new(self.endpoint.addr()).to_string()
     }
 
-    /// The UDP sockets we are bound to.
     pub fn sockets(&self) -> Vec<SocketAddr> {
         self.endpoint.bound_sockets()
     }
@@ -261,12 +234,10 @@ impl Net {
         bail!("cannot connect: {failure}")
     }
 
-    /// Did this peer fail to answer a moment ago?
     pub fn is_unreachable(&self, peer: &PubKey) -> bool {
         self.unreachable.lock().unwrap().get(peer).is_some_and(|until| *until > Instant::now())
     }
 
-    /// Note that a peer did not answer when we last ran.
     pub fn mark_unreachable(&self, peer: &PubKey) {
         self.unreachable.lock().unwrap().insert(*peer, Instant::now() + GIVE_UP_FOR);
     }
@@ -275,8 +246,7 @@ impl Net {
         self.connections.lock().unwrap().remove(peer);
     }
 
-    /// Send a request, optionally followed by a file, and read the reply.
-    /// The stream is returned so that a `Reply::Data` can be read from it.
+    /// Send a request (optionally followed by a file); the stream is returned so a `Reply::Data` body can be read from it.
     pub async fn call(&self, peer: &PubKey, request: &Request, body: Option<&Path>) -> Result<(Reply, RecvStream)> {
         let exchange = async {
             let connection = self.connection(peer).await?;
@@ -299,9 +269,7 @@ impl Net {
         outcome
     }
 
-    /// Say goodbye to every peer and release the sockets. Winding down
-    /// relay connections can take seconds; peers see the goodbye at once, so
-    /// a short-lived program need not wait for the rest.
+    /// Say goodbye to every peer and release the sockets; relay wind-down can be slow, so `patience` bounds the wait.
     pub async fn close(&self, patience: Duration) {
         let connections: Vec<Connection> = self.connections.lock().unwrap().drain().map(|(_, c)| c).collect();
         for connection in connections {

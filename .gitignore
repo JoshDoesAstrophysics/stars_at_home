@@ -1,9 +1,13 @@
 # likely to be permanent
 .*
 !.gitignore
+!.dockerignore
 /docker/node/empty-dist/*
 !/docker/node/empty-dist/.gitkeep
 /node/target/
+*.egg-info/
+__pycache__/
+build/
 
 # temp to make min version
 docs/
@@ -12,3 +16,4 @@ sidequest/
 slurm/
 tests/
 *.md
+!README.md

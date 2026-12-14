@@ -23,7 +23,7 @@ pub fn now() -> u64 {
 }
 
 fn utc_stamp(secs: u64) -> String {
-    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    // Howard Hinnant's civil-from-days algorithm
     let days = (secs / 86400) as i64 + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days.rem_euclid(146_097);
@@ -41,8 +41,7 @@ pub type WantedPieces = HashMap<String, WantedPiece>;
 
 static LOG_TO_STDERR: AtomicBool = AtomicBool::new(false);
 
-/// The requester's tool prints its answer on standard output, so anything
-/// said along the way must go elsewhere.
+/// Keeps stdout free for the requester tool's answer.
 pub fn log_to_stderr() {
     LOG_TO_STDERR.store(true, Ordering::SeqCst);
 }
@@ -61,8 +60,7 @@ pub struct Options {
     pub settle: Duration,
     /// How often stored data is checked against what the network wants kept.
     pub store_interval: Duration,
-    /// Nodes keep data for others and tell peers about themselves; a
-    /// requester's tool does neither.
+    /// False for a requester's tool, which neither keeps data for others nor announces itself.
     pub is_node: bool,
 }
 
@@ -83,7 +81,6 @@ pub struct NodeRecord {
 }
 
 pub struct Node {
-    /// This device's key, which signs its events and is its network identity.
     pub key: Keypair,
     pub id: PubKey,
     pub ledger: Mutex<Ledger>,
@@ -91,14 +88,12 @@ pub struct Node {
     pub net: Net,
     pub opts: Options,
     pub data_dir: PathBuf,
-    /// Nodes we were told about when joining, with their addresses.
     pub bootstrap: Mutex<Vec<(PubKey, String)>>,
     pub peers: Mutex<HashMap<PubKey, PeerState>>,
-    /// Peers an exchange is under way with.
     pub in_flight: Mutex<std::collections::HashSet<PubKey>>,
     /// The latest record from every node we have heard of, ourselves included.
     pub records: Mutex<HashMap<PubKey, NodeRecord>>,
-    /// What the ledger said should be kept, when last worked out.
+    /// Cache of the ledger's wanted pieces, with when it was computed.
     wanted: Mutex<Option<(Instant, Arc<WantedPieces>)>>,
     /// Pieces no node had when asked, and when to ask again.
     pub retry_after: Mutex<HashMap<String, Instant>>,
@@ -110,14 +105,7 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new(
-        key: Keypair,
-        ledger: Ledger,
-        store: PieceStore,
-        net: Net,
-        opts: Options,
-        data_dir: PathBuf,
-    ) -> Arc<Node> {
+    pub fn new(key: Keypair, ledger: Ledger, store: PieceStore, net: Net, opts: Options, data_dir: PathBuf) -> Arc<Node> {
         Arc::new(Node {
             id: key.public(),
             key,
@@ -157,7 +145,6 @@ impl Node {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    /// Remember a peer named in a join code, so we can find the network again.
     pub fn add_bootstrap(&self, address: &str) -> Result<PubKey> {
         let id = self.net.learn(address)?;
         let mut bootstrap = self.bootstrap.lock().unwrap();
@@ -167,8 +154,7 @@ impl Node {
         Ok(id)
     }
 
-    /// The pieces the network should be keeping, recomputed when the last
-    /// answer is older than `max_age` or lacks the piece being asked about.
+    /// Recomputed when the cached answer is older than `max_age` or lacks `must_have`.
     pub fn wanted(&self, max_age: Duration, must_have: Option<&str>) -> Arc<WantedPieces> {
         let cached = self.wanted.lock().unwrap().clone();
         if let Some((at, wanted)) = cached {
@@ -181,7 +167,6 @@ impl Node {
         wanted
     }
 
-    /// Nodes whose records are recent enough to count on.
     pub fn live_nodes(&self) -> Vec<(PubKey, NodeRecord)> {
         let oldest = now().saturating_sub(RECORD_LIFE_S);
         let records = self.records.lock().unwrap();

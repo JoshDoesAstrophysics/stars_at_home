@@ -1,10 +1,4 @@
-//! The piece store: data a node keeps for the network.
-//!
-//! Anything larger than an event (a result archive, a checkpoint, a starting
-//! model) is an *object*: a file cut into pieces of equal size, each named
-//! by the SHA-256 of its contents. An event that refers to an object lists
-//! its pieces, so a piece can be fetched from anyone and checked on arrival,
-//! and the pieces of one object can live on different nodes.
+//! The piece store: objects cut into equal pieces, each named by the SHA-256 of its contents.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,8 +13,7 @@ pub const DEFAULT_MIN_PIECE: u64 = 1 << 20;
 pub const MAX_PIECES: usize = 64;
 const SMALLEST_PIECE: u64 = 4096;
 
-/// An object as events describe it: its size, the size of every piece but
-/// the last, and the pieces in order.
+/// An object as events describe it: its size, the size of every piece but the last, and the pieces in order.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectRef {
@@ -46,7 +39,6 @@ impl ObjectRef {
         Ok(())
     }
 
-    /// Each piece's name and length.
     pub fn parts(&self) -> impl Iterator<Item = (&str, u64)> {
         let last = self.pieces.len().saturating_sub(1);
         self.pieces.iter().enumerate().map(move |(i, name)| {
@@ -56,8 +48,7 @@ impl ObjectRef {
     }
 }
 
-/// The piece size for an object: the smallest power of two, not below
-/// `min_piece`, that needs no more than `MAX_PIECES` pieces.
+/// The smallest power of two, not below `min_piece`, that needs no more than `MAX_PIECES` pieces.
 pub fn piece_size_for(size: u64, min_piece: u64) -> u64 {
     let mut piece = min_piece.max(SMALLEST_PIECE).next_power_of_two();
     while size.div_ceil(piece) > MAX_PIECES as u64 {
@@ -72,8 +63,7 @@ pub struct PieceStore {
     pub capacity: u64,
     pub min_piece: u64,
     have: Mutex<HashMap<String, u64>>,
-    /// Pieces just made here that no event refers to yet. They must not be
-    /// tidied away in the moment between being written and being announced.
+    /// Pieces just made here that no event refers to yet; they must not be tidied away before being announced.
     pinned: Mutex<HashSet<String>>,
 }
 
@@ -109,7 +99,7 @@ impl PieceStore {
             if is_piece_name(&name) {
                 have.insert(name, entry.metadata()?.len());
             } else {
-                // Left over from an interrupted transfer.
+                // leftover from an interrupted transfer
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -140,8 +130,7 @@ impl PieceStore {
         self.capacity.saturating_sub(self.used())
     }
 
-    /// Is there room to keep the results of another run? A node with less
-    /// than a twentieth of its storage (or 256 MiB) free stops taking work.
+    /// False once less than a twentieth of storage (or 256 MiB) is free; the node then stops taking work.
     pub fn has_room(&self) -> bool {
         self.free() >= (self.capacity / 20).min(256 << 20)
     }
@@ -150,8 +139,7 @@ impl PieceStore {
         self.dir.join(format!("incoming-{:016x}", rand::random::<u64>()))
     }
 
-    /// Move a finished download into the store if it is the piece it claims
-    /// to be. The temporary file is consumed either way.
+    /// Move a finished download into the store if it is the piece it claims to be; the temporary file is consumed either way.
     pub fn commit(&self, temp: &Path, piece: &str, size: u64) -> Result<()> {
         let checked = std::fs::File::open(temp).map_err(anyhow::Error::from).and_then(|f| hash_reader(f, None));
         match checked {
@@ -171,9 +159,7 @@ impl PieceStore {
         }
     }
 
-    /// Cut a file into pieces, keep them, and describe the object. The
-    /// pieces are protected from `remove_unpinned` until `release` is called,
-    /// which the caller does once an event refers to them.
+    /// Cut a file into pieces and keep them; they are protected from `remove_unpinned` until `release`.
     pub fn add_file(&self, file: &Path) -> Result<ObjectRef> {
         let mut source = std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
         let size = source.metadata()?.len();
@@ -219,8 +205,7 @@ impl PieceStore {
         Ok(())
     }
 
-    /// Stop protecting an object's pieces: from now on they are kept only
-    /// while the ledger wants them.
+    /// Stop protecting an object's pieces, so they are kept only while the ledger wants them.
     pub fn release(&self, object: &ObjectRef) {
         let mut pinned = self.pinned.lock().unwrap();
         for piece in &object.pieces {
@@ -279,10 +264,8 @@ mod tests {
         store.assemble(&object, &copy).unwrap();
         assert_eq!(std::fs::read(&copy).unwrap(), data);
 
-        // A damaged piece is noticed; a missing one too.
         std::fs::write(store.path(&object.pieces[1]), vec![0u8; 4096]).unwrap();
         assert!(store.assemble(&object, &copy).is_err());
-        // Fresh pieces survive tidying until they are released.
         assert_eq!(store.remove_unpinned(&object.pieces[1]), 0);
         store.release(&object);
         assert_eq!(store.remove_unpinned(&object.pieces[1]), 4096);

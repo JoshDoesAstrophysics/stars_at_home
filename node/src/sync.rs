@@ -1,15 +1,4 @@
-//! Keeping in step with peers: events, node records and stored pieces.
-//!
-//! Every few seconds a node contacts some of the nodes it knows. The two
-//! compare how much they hold of each author's chain and exchange what the
-//! other lacks, so an event published anywhere spreads to everyone. They
-//! also pass on *node records*: short signed notes in which each node says
-//! where it can be reached and how much storage it offers. Records are not
-//! part of the ledger; only the newest one per node is kept.
-//!
-//! Separately, each node keeps comparing what it stores with what the ledger
-//! says the network should be keeping, fetches the pieces that are its to
-//! keep, and deletes what nobody needs any more.
+//! Syncs events, node records and stored pieces with peers.
 
 use crate::crypto::{parse_hex32, parse_hex64, record_id, verify, PubKey};
 use crate::event::Envelope;
@@ -28,13 +17,10 @@ use std::time::{Duration, Instant};
 const MAX_SYNC_EVENTS: usize = 2000;
 const MAX_SYNC_BYTES: usize = 4 << 20;
 const MAX_PEERS_PER_ROUND: usize = 8;
-/// Pieces fetched in one pass over the store, so one pass stays short.
 const FETCHES_PER_PASS: usize = 64;
 const JOIN_PREFIX: &str = "sahnet_";
 
-// ------------------------------------------------------------ join codes
-
-/// A join code names a network and one node of it: `sahnet_<id>_<address>`.
+/// Format: `sahnet_<id>_<address>`.
 pub fn join_code(network_id: &str, address: &str) -> String {
     format!("{JOIN_PREFIX}{network_id}_{address}")
 }
@@ -42,15 +28,12 @@ pub fn join_code(network_id: &str, address: &str) -> String {
 pub fn parse_join_code(text: &str) -> Result<(String, String)> {
     let parts = text.trim().strip_prefix(JOIN_PREFIX).and_then(|rest| rest.split_once('_'));
     match parts {
-        Some((network, address)) if parse_hex32(network).is_some() && parse_address(address).is_ok() => {
-            Ok((network.to_string(), address.to_string()))
-        }
+        Some((network, address)) if parse_hex32(network).is_some() && parse_address(address).is_ok() => Ok((network.to_string(), address.to_string())),
         _ => bail!("that is not a join code (it starts with {JOIN_PREFIX} and is given out by a running node)"),
     }
 }
 
-/// Ask the peers of a join code for the network's rules, and check that
-/// they are the rules the code names.
+/// Asks the peers for the network's rules and checks they are the ones `network_id` names.
 pub async fn fetch_genesis(net: &Net, network_id: &str, peers: &[PubKey]) -> Result<Network> {
     let mut problems = Vec::new();
     for peer in peers {
@@ -67,8 +50,6 @@ pub async fn fetch_genesis(net: &Net, network_id: &str, peers: &[PubKey]) -> Res
     bail!("could not reach the network: {}", problems.join("; "))
 }
 
-// ---------------------------------------------------------- node records
-
 #[derive(Serialize, Deserialize)]
 struct RecordPayload {
     net: String,
@@ -78,7 +59,6 @@ struct RecordPayload {
     free: u64,
 }
 
-/// Sign a fresh record about ourselves if the last one is getting old.
 pub fn refresh_own_record(node: &Node) {
     if !node.opts.is_node {
         return;
@@ -98,8 +78,7 @@ pub fn refresh_own_record(node: &Node) {
     node.records.lock().unwrap().insert(node.id, record);
 }
 
-/// Take in a record a peer passed on. Only nodes known to the ledger are
-/// believed, and only about themselves.
+/// Only nodes known to the ledger are believed, and only about themselves.
 fn accept_record(node: &Node, envelope: &Envelope) -> bool {
     let (Some(author), Some(signature)) = (parse_hex32(&envelope.a), parse_hex64(&envelope.s)) else {
         return false;
@@ -126,13 +105,7 @@ fn accept_record(node: &Node, envelope: &Envelope) -> bool {
         return false;
     }
     let _ = node.net.learn(&payload.address);
-    let record = NodeRecord {
-        ts: payload.ts,
-        address: payload.address,
-        capacity: payload.capacity,
-        free: payload.free,
-        envelope: envelope.clone(),
-    };
+    let record = NodeRecord { ts: payload.ts, address: payload.address, capacity: payload.capacity, free: payload.free, envelope: envelope.clone() };
     records.insert(author, record);
     true
 }
@@ -144,13 +117,11 @@ fn records_to_share(node: &Node) -> Vec<Envelope> {
 #[derive(Serialize, Deserialize, Default)]
 struct SavedPeers {
     addresses: Vec<String>,
-    /// Peers that did not answer, and when (so the next run skips them at first).
+    /// Peers that did not answer, and when; the next run skips them at first.
     #[serde(default)]
     silent: HashMap<String, u64>,
 }
 
-/// Remember the nodes we know between runs, so that a restart finds the
-/// network again without a join code.
 pub fn save_peers(node: &Node) {
     let addresses = node.bootstrap.lock().unwrap().iter().map(|(_, a)| a.clone()).collect();
     let mut saved = SavedPeers { addresses, silent: HashMap::new() };
@@ -182,18 +153,11 @@ pub fn load_peers(node: &Node) {
     }
 }
 
-// ---------------------------------------------------------------- serving
-
 fn refuse(reason: impl Into<String>) -> Reply {
     Reply::No { reason: reason.into() }
 }
 
-async fn answer(
-    node: &Arc<Node>,
-    request: Request,
-    send: &mut iroh::endpoint::SendStream,
-    recv: &mut iroh::endpoint::RecvStream,
-) -> Result<()> {
+async fn answer(node: &Arc<Node>, request: Request, send: &mut iroh::endpoint::SendStream, recv: &mut iroh::endpoint::RecvStream) -> Result<()> {
     let short = node.ledger.lock().unwrap().network.short.clone();
     let reply = match request {
         Request::Genesis => Reply::Genesis { raw: node.ledger.lock().unwrap().network.raw.clone() },
@@ -211,8 +175,7 @@ async fn answer(
         Request::Push { events, .. } => {
             let results = node.ledger.lock().unwrap().accept_many(&events, now());
             let accepted = results.iter().filter(|r| matches!(r, Ok(Accepted::New(_)))).count() as u32;
-            let refused: Vec<String> =
-                results.iter().filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}"))).collect();
+            let refused: Vec<String> = results.iter().filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}"))).collect();
             if accepted > 0 {
                 node.news.notify_waiters();
                 node.wake_sync.notify_one();
@@ -251,7 +214,6 @@ async fn answer(
     write_frame(send, &reply).await
 }
 
-/// Answer peers until the endpoint closes.
 pub async fn serve(node: Arc<Node>) {
     while let Some(incoming) = node.net.endpoint.accept().await {
         let node = node.clone();
@@ -267,7 +229,7 @@ pub async fn serve(node: Arc<Node>) {
                         answer(&node, request, &mut send, &mut recv).await?;
                         send.finish().map_err(|e| anyhow!("{e}"))
                     };
-                    // A stalled peer must not hold a stream open for ever.
+                    // a stalled peer must not hold a stream open forever
                     let _ = tokio::time::timeout(Duration::from_secs(600), work).await;
                 });
             }
@@ -275,9 +237,7 @@ pub async fn serve(node: Arc<Node>) {
     }
 }
 
-// ---------------------------------------------------------------- syncing
-
-/// Exchange events and node records with one peer until neither has news.
+/// Exchanges events and node records with one peer until neither has news.
 pub async fn sync_peer(node: &Node, peer: &PubKey) -> Result<()> {
     for _ in 0..10_000 {
         let (net, heads) = {
@@ -315,8 +275,7 @@ pub async fn sync_peer(node: &Node, peer: &PubKey) -> Result<()> {
     Ok(())
 }
 
-/// The peers worth contacting now: those we were told about, those whose
-/// records we hold and, where an address lookup exists, other recent nodes.
+/// Peers worth contacting now: bootstrap nodes, nodes with records and, on the public relay, recent nodes from the ledger.
 fn peers_to_contact(node: &Node) -> Vec<PubKey> {
     let mut peers: Vec<PubKey> = node.bootstrap.lock().unwrap().iter().map(|(id, _)| *id).collect();
     peers.extend(node.live_nodes().into_iter().map(|(id, _)| id));
@@ -365,10 +324,7 @@ fn note_outcome(node: &Node, peer: PubKey, outcome: &Result<()>) {
     }
 }
 
-/// Start a round with every chosen peer at once and return the peers that
-/// answered within `patience`, or within `grace` of the first answer. An
-/// unreachable peer takes a long time to give up on, so exchanges that are
-/// still going carry on in the background rather than hold everyone up.
+/// Syncs with peers in parallel; returns those that answered in time while slow ones carry on in the background.
 pub async fn sync_all(node: &Arc<Node>, patience: Duration, grace: Duration) -> Vec<PubKey> {
     refresh_own_record(node);
     let (report, mut reports) = tokio::sync::mpsc::unbounded_channel();
@@ -423,9 +379,6 @@ pub async fn run(node: Arc<Node>) {
     save_peers(&node);
 }
 
-// ---------------------------------------------------------------- storage
-
-/// A node as far as storing a piece is concerned.
 #[derive(Clone, Debug)]
 pub struct StorageNode {
     pub id: PubKey,
@@ -433,11 +386,7 @@ pub struct StorageNode {
     pub free: u64,
 }
 
-/// Which nodes should keep a piece: the `copies` best-ranked nodes that
-/// have room for it. The ranking is a fixed pseudo-random order for each
-/// piece, weighted by the storage each node offers, so every node works out
-/// the same answer, big nodes take proportionally more, and little moves
-/// when a node comes or goes.
+/// The `copies` best-ranked nodes with room for a piece, by a storage-weighted hash order every node computes identically.
 pub fn placement(piece: &str, size: u64, nodes: &[StorageNode], copies: usize) -> Vec<PubKey> {
     let mut ranked: Vec<(f64, PubKey)> = nodes
         .iter()
@@ -453,13 +402,11 @@ pub fn placement(piece: &str, size: u64, nodes: &[StorageNode], copies: usize) -
     ranked.into_iter().take(copies).map(|(_, id)| id).collect()
 }
 
-/// Every live node other than this one, as storage.
 fn other_storage(node: &Node) -> Vec<StorageNode> {
     let live = node.live_nodes().into_iter().filter(|(id, _)| *id != node.id);
     live.map(|(id, r)| StorageNode { id, capacity: r.capacity, free: r.free }).collect()
 }
 
-/// Download one piece from the first source that has it.
 pub async fn fetch_piece(node: &Arc<Node>, piece: &str, size: u64, sources: &[PubKey]) -> bool {
     let mut tried = HashSet::from([node.id]);
     for source in sources.iter().filter(|id| tried.insert(**id)) {
@@ -484,20 +431,18 @@ pub async fn fetch_piece(node: &Arc<Node>, piece: &str, size: u64, sources: &[Pu
     false
 }
 
-/// Where a piece is most likely to be: whoever made it, then the nodes
-/// that should be keeping it, then everyone else we know.
+/// Candidate sources in order: the producer, the assigned keepers, then every other known node.
 fn likely_holders(node: &Node, piece: &str, size: u64, producer: Option<PubKey>, copies: usize) -> Vec<PubKey> {
     let others = other_storage(node);
     let mut sources: Vec<PubKey> = producer.into_iter().collect();
     sources.extend(placement(piece, size, &others, copies));
     sources.extend(others.iter().map(|n| n.id));
     sources.extend(node.bootstrap.lock().unwrap().iter().map(|(id, _)| *id));
-    // Ask the nodes that have been answering before the ones that have not.
+    // nodes that have been answering come first
     sources.sort_by_key(|id| node.net.is_unreachable(id));
     sources
 }
 
-/// Make sure every piece of an object is in our store.
 pub async fn ensure_object(node: &Arc<Node>, object: &ObjectRef, producer: Option<PubKey>) -> Result<()> {
     let copies = node.ledger.lock().unwrap().network.genesis.storage_copies as usize;
     for (piece, size) in object.parts() {
@@ -512,8 +457,7 @@ pub async fn ensure_object(node: &Arc<Node>, object: &ObjectRef, producer: Optio
     Ok(())
 }
 
-/// Hand an object's pieces to the nodes that should keep them. Returns the
-/// smallest number of copies any piece ended up with.
+/// Returns the smallest number of copies any piece ended up with.
 pub async fn push_object(node: &Arc<Node>, object: &ObjectRef, reachable: &[PubKey]) -> Result<usize> {
     let copies = node.ledger.lock().unwrap().network.genesis.storage_copies as usize;
     let others: Vec<StorageNode> = other_storage(node).into_iter().filter(|n| reachable.contains(&n.id)).collect();
@@ -535,18 +479,14 @@ pub async fn push_object(node: &Arc<Node>, object: &ObjectRef, reachable: &[PubK
             }
         }
         if stored == 0 {
-            bail!(
-                "no node took the data ({})",
-                if problems.is_empty() { "none has room".into() } else { problems.join("; ") }
-            );
+            bail!("no node took the data ({})", if problems.is_empty() { "none has room".into() } else { problems.join("; ") });
         }
         fewest = fewest.min(stored);
     }
     Ok(fewest)
 }
 
-/// One pass over the store: drop what the network no longer wants, fetch
-/// what is ours to keep, and when short of room hand our surplus to others.
+/// One pass: drop unwanted pieces, fetch those this node should keep, and shed surplus when nearly full.
 pub async fn maintain_store(node: &Arc<Node>) {
     let wanted = node.wanted(Duration::ZERO, None);
     let mut freed = 0u64;
@@ -564,7 +504,6 @@ pub async fn maintain_store(node: &Arc<Node>) {
     let copies = node.ledger.lock().unwrap().network.genesis.storage_copies as usize;
     let others = other_storage(node);
 
-    // Fetch the pieces this node is one of the keepers of.
     let mut everyone = others.clone();
     everyone.push(StorageNode { id: node.id, capacity: node.store.capacity, free: node.store.free() });
     let mut missing: Vec<(&String, &WantedPiece)> = wanted.iter().filter(|(piece, _)| !node.store.has(piece)).collect();
@@ -596,7 +535,6 @@ pub async fn maintain_store(node: &Arc<Node>) {
     }
     node.retry_after.lock().unwrap().retain(|piece, _| wanted.contains_key(piece));
 
-    // Short of room: let go of pieces that enough other nodes hold.
     let high_water = node.store.capacity / 10 * 9;
     if node.store.used() <= high_water || others.is_empty() {
         return;
@@ -612,9 +550,7 @@ pub async fn maintain_store(node: &Arc<Node>) {
     }
     let mut confirmed: HashMap<String, usize> = HashMap::new();
     for (keeper, pieces) in ask {
-        if let Ok((Reply::Have { have }, _)) =
-            node.net.call(&keeper, &Request::Have { pieces: pieces.clone() }, None).await
-        {
+        if let Ok((Reply::Have { have }, _)) = node.net.call(&keeper, &Request::Have { pieces: pieces.clone() }, None).await {
             for (piece, _) in pieces.into_iter().zip(have).filter(|(_, has)| *has) {
                 *confirmed.entry(piece).or_default() += 1;
             }
@@ -660,11 +596,7 @@ mod tests {
 
     fn nodes(sizes: &[u64]) -> Vec<StorageNode> {
         let gib = 1u64 << 30;
-        sizes
-            .iter()
-            .enumerate()
-            .map(|(i, s)| StorageNode { id: [i as u8 + 1; 32], capacity: s * gib, free: s * gib })
-            .collect()
+        sizes.iter().enumerate().map(|(i, s)| StorageNode { id: [i as u8 + 1; 32], capacity: s * gib, free: s * gib }).collect()
     }
 
     fn piece(n: u32) -> String {
@@ -702,10 +634,8 @@ mod tests {
     fn placement_is_stable_and_skips_full_nodes() {
         let mut all = nodes(&[50, 50, 50, 50, 50]);
         let before: Vec<Vec<PubKey>> = (0..500).map(|n| placement(&piece(n), 1 << 20, &all, 2)).collect();
-        // The order nodes are listed in does not matter.
         all.reverse();
         assert!((0..500).all(|n| placement(&piece(n), 1 << 20, &all, 2) == before[n as usize]));
-        // A node that fills up loses its pieces to others; nothing else moves.
         all.iter_mut().find(|n| n.id == [3; 32]).unwrap().free = 0;
         let mut moved = 0;
         for n in 0..500u32 {
@@ -716,7 +646,7 @@ mod tests {
             moved += usize::from(after != before[n as usize]);
         }
         assert!((100..300).contains(&moved), "{moved} of 500 placements changed");
-        // With fewer nodes than copies wanted, everyone keeps everything.
+        // fewer nodes than copies: everyone keeps everything
         assert_eq!(placement(&piece(1), 1, &nodes(&[5]), 3).len(), 1);
     }
 }

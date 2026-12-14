@@ -18,12 +18,11 @@ from .spec import Catalog, SpecError, load_spec, n_models, summarise
 
 MAX_EXTRACTED_BYTES = 50 * 1024**3
 STATES = ("queued", "running", "done", "timed_out", "failed", "cancelled")
-# Files every segment of a model writes afresh; kept apart per segment.
 PER_SEGMENT = ("inlist", "star.log", "task.json")
 
 
 class CliError(Exception):
-    """A problem to report to the user without a traceback."""
+    """Error shown to the user without a traceback."""
 
 
 def duration(seconds: float | None) -> str:
@@ -47,18 +46,14 @@ def size(n: float | None) -> str:
     return f"{n:.1f} GiB"
 
 
-# ---------------------------------------------------------------- identity
-
 def _print_account(account: dict[str, Any]) -> None:
     ratio = account["ratio"]
     print(f"account: {account['id']}")
     for device in account["devices"]:
         kind = "node" if device["role"] == "node" else "requester tool"
         print(f"  device {device['id'][:12]}  {kind:<15} {device['name']}")
-    print(f"contributed: {account['contributed_core_hours']:.2f} core-hours "
-          f"({account['runs_done']} runs)")
-    print(f"received:    {account['consumed_core_hours']:.2f} core-hours "
-          f"({account['runs_received']} runs)")
+    print(f"contributed: {account['contributed_core_hours']:.2f} core-hours ({account['runs_done']} runs)")
+    print(f"received:    {account['consumed_core_hours']:.2f} core-hours ({account['runs_received']} runs)")
     shown = "-" if ratio is None else f"{ratio:.2f}"
     print(f"ratio:       {shown} (contributed / received)")
 
@@ -67,8 +62,7 @@ def cmd_account(args: Any) -> int:
     if args.action == "create":
         made = engine.call("account-create")
         print(f"Created an account on this machine: {made['id']}")
-        print("Its credential is the account. `starsathome account export` prints it, so you can "
-              "use the same account on another machine or give it to your own nodes.")
+        print("Its credential is the account. `starsathome account export` prints it, so you can use the same account on another machine or give it to your own nodes.")
     elif args.action == "import":
         if not args.value:
             raise CliError("give the credential to import (it starts with sah_)")
@@ -90,15 +84,11 @@ def cmd_join(args: Any) -> int:
     code = args.code or os.environ.get("STARSATHOME_JOIN") or input("Join code: ")
     joined = engine.call("join", code.strip(), progress=True)
     if joined["created_account"]:
-        print("Created an account for you on this machine "
-              "(`starsathome account export` prints its credential).")
-    print(f"Joined network {joined['name']!r} ({joined['network'][:16]}), which runs MESA "
-          f"{joined['mesa_version']} and takes batches of at least {joined['min_grid_size']} models.")
+        print("Created an account for you on this machine (`starsathome account export` prints its credential).")
+    print(f"Joined network {joined['name']!r} ({joined['network'][:16]}), which runs MESA {joined['mesa_version']} and takes batches of at least {joined['min_grid_size']} models.")
     print(f"Your account: {joined['account']}")
     return 0
 
-
-# ----------------------------------------------------------------- batches
 
 def get_catalog() -> Catalog:
     return Catalog(engine.call("catalog"))
@@ -123,8 +113,7 @@ def cmd_controls(args: Any) -> int:
             note = f"NOT ALLOWED: {denied}" if denied else ""
             print(f"{namelist + '.' + name:<52} {kind_name:<8} {note}".rstrip())
             shown += 1
-    print(f"{shown} controls (MESA {catalog.mesa}). Their meaning is in MESA's documentation.",
-          file=sys.stderr)
+    print(f"{shown} controls (MESA {catalog.mesa}). Their meaning is in MESA's documentation.", file=sys.stderr)
     return 0
 
 
@@ -136,7 +125,7 @@ def _load(args: Any) -> dict[str, Any]:
 
 
 def _warnings(spec: dict[str, Any]) -> list[str]:
-    """Things a requester should know about before spending volunteers' time."""
+    """Notes shown before submitting."""
     notes = []
 
     def is_set(name: str) -> bool:
@@ -145,12 +134,9 @@ def _warnings(spec: dict[str, Any]) -> list[str]:
         return any(t and float(t.lower().replace("d", "e")) != 0 for t in tokens)
 
     if spec["replication"] > 1 and (is_set("d_st_factor") or is_set("am_nu_st_factor")):
-        notes.append("Spruit-Tayler mixing (D_ST_factor, am_nu_ST_factor) is not bit-reproducible in MESA "
-                     "when run on several threads, so two volunteers will not agree on these models and "
-                     "they will end as failed. Use replication = 1 for this batch.")
+        notes.append("Spruit-Tayler mixing (D_ST_factor, am_nu_ST_factor) is not bit-reproducible in MESA when run on several threads, so two volunteers will not agree on these models and they will end as failed. Use replication = 1 for this batch.")
     if spec.get("start") and spec["start"]["kind"] == "photo":
-        notes.append("Starting from a photo is a MESA restart: star_job actions named ..._initial_... are "
-                     "skipped. The photo must come from the same MESA release as the network runs.")
+        notes.append("Starting from a photo is a MESA restart: star_job actions named ..._initial_... are skipped. The photo must come from the same MESA release as the network runs.")
     return notes
 
 
@@ -175,8 +161,7 @@ def cmd_submit(args: Any) -> int:
     for note in _warnings(spec):
         print(f"Note: {note}")
     n = engine.call("check", send=spec)["n_tasks"]
-    copies = f" x {spec['replication']} (each model is run by {spec['replication']} volunteers)" \
-        if spec["replication"] > 1 else ""
+    copies = f" x {spec['replication']} (each model is run by {spec['replication']} volunteers)" if spec["replication"] > 1 else ""
     hours = n * spec["replication"] * spec["max_wall_s"] / 3600
     unit = "segment" if spec["checkpoint_every"] else "model"
     limit = f"Each {unit} may use up to {spec['max_wall_s'] // 60} minutes of a volunteer's machine{copies}"
@@ -198,13 +183,10 @@ def cmd_submit(args: Any) -> int:
 
 
 def _print_batches(batches: list[dict[str, Any]]) -> None:
-    print(f"{'BATCH':<10}  {'NAME':<22} {'STATE':<10} {'MODELS':>7} {'QUEUED':>7} {'RUNNING':>7} "
-          f"{'DONE':>6} {'FAILED':>6} {'TIMEOUT':>7}")
+    print(f"{'BATCH':<10}  {'NAME':<22} {'STATE':<10} {'MODELS':>7} {'QUEUED':>7} {'RUNNING':>7} {'DONE':>6} {'FAILED':>6} {'TIMEOUT':>7}")
     for b in batches:
         c = b["counts"]
-        print(f"{b['id'][:10]:<10}  {b['name'][:22]:<22} {b['state']:<10} {b['n_tasks']:>7} "
-              f"{c['queued']:>7} {c['running']:>7} {c['done']:>6} {c['failed']:>6} "
-              f"{c['timed_out']:>7}")
+        print(f"{b['id'][:10]:<10}  {b['name'][:22]:<22} {b['state']:<10} {b['n_tasks']:>7} {c['queued']:>7} {c['running']:>7} {c['done']:>6} {c['failed']:>6} {c['timed_out']:>7}")
 
 
 def cmd_status(args: Any) -> int:
@@ -230,14 +212,12 @@ def cmd_tasks(args: Any) -> int:
     varied = list(tasks[0]["set"]) if tasks else []
     heads = [v.split(".", 1)[1] for v in varied]
     widths = [max([len(h)] + [len(t["set"][v]) for t in tasks]) for h, v in zip(heads, varied, strict=True)]
-    print(f"{'IDX':>6}  {'STATE':<10} {'SEG':>4} {'TRIES':>5} {'WALL':>8} {'RESULT':>10}  "
-          + "  ".join(f"{h:<{w}}" for h, w in zip(heads, widths, strict=True)) + "  WHY")
+    print(f"{'IDX':>6}  {'STATE':<10} {'SEG':>4} {'TRIES':>5} {'WALL':>8} {'RESULT':>10}  " + "  ".join(f"{h:<{w}}" for h, w in zip(heads, widths, strict=True)) + "  WHY")
     for t in tasks:
         values = "  ".join(f"{t['set'][v]:<{w}}" for v, w in zip(varied, widths, strict=True))
         why = t.get("code") or t.get("detail") or ""
         wall = t["wall_s"] if t["archives"] else None
-        print(f"{t['idx']:>6}  {t['state']:<10} {t['seg']:>4} {t['attempts']:>5} {duration(wall):>8} "
-              f"{size(t['size'] if t['archives'] else None):>10}  {values}  {why}")
+        print(f"{t['idx']:>6}  {t['state']:<10} {t['seg']:>4} {t['attempts']:>5} {duration(wall):>8} {size(t['size'] if t['archives'] else None):>10}  {values}  {why}")
     return 0
 
 
@@ -258,26 +238,21 @@ def cmd_release(args: Any) -> int:
 
 def cmd_queue(args: Any) -> int:
     status = engine.call("status")
-    print(f"Network {status['network']!r}: {status['nodes_recently_active']} nodes active recently "
-          f"({status['threads_recently_active']} threads), {status['nodes_known']} known")
+    print(f"Network {status['network']!r}: {status['nodes_recently_active']} nodes active recently ({status['threads_recently_active']} threads), {status['nodes_known']} known")
     store = status["storage"]
-    print(f"Storage offered by nodes seen just now: {size(store['capacity'])}, "
-          f"{size(store['capacity'] - store['free'])} in use, on {store['nodes']} node(s)")
+    print(f"Storage offered by nodes seen just now: {size(store['capacity'])}, {size(store['capacity'] - store['free'])} in use, on {store['nodes']} node(s)")
     for state, n in status["tasks"].items():
         print(f"  {state:<10} {n}")
     if status["leaderboard"]:
         print("Contributors (core-hours given / used):")
         for entry in status["leaderboard"][:20]:
             name = entry["name"] or entry["id"][:12]
-            print(f"  {name:<24} {entry['contributed_core_hours']:>10.2f} "
-                  f"{entry['consumed_core_hours']:>10.2f}   {entry['runs_done']} runs")
+            print(f"  {name:<24} {entry['contributed_core_hours']:>10.2f} {entry['consumed_core_hours']:>10.2f}   {entry['runs_done']} runs")
     return 0
 
 
-# ------------------------------------------------------------------ results
-
 def _unpacked(model_dir: Path) -> int:
-    """How many segments of this model are already unpacked."""
+    """Segments already unpacked."""
     try:
         return int((model_dir / ".segments").read_text())
     except (OSError, ValueError):
@@ -300,8 +275,7 @@ def _unpack_segment(archive: Path, model_dir: Path, seg: int, segmented: bool) -
         staging = Path(scratch) / "segment"
         extract_archive(archive, staging, MAX_EXTRACTED_BYTES)
         if segmented:
-            # A model run in segments has one log, inlist and summary per
-            # segment; its LOGS directory and final model are the union.
+            # per-segment files go under segments/; LOGS and final.mod are the union
             apart = staging / "segments" / f"{seg:04d}"
             for name in PER_SEGMENT:
                 if (staging / name).is_file():
@@ -339,26 +313,18 @@ def cmd_fetch(args: Any) -> int:
     varied = list(tasks[0]["set"]) if tasks else []
     with open(out / "manifest.csv", "w", newline="") as fh:
         writer = csv.writer(fh)
-        writer.writerow(["idx", "directory", "state", "termination_code", "detail", "model_number",
-                         "segments", "wall_seconds", "threads", "worker", "verified", *varied])
+        writer.writerow(["idx", "directory", "state", "termination_code", "detail", "model_number", "segments", "wall_seconds", "threads", "worker", "verified", *varied])
         for task in tasks:
             got = _unpacked(out / f"model_{task['idx']:06d}")
-            writer.writerow([
-                task["idx"], f"model_{task['idx']:06d}" if got else "", task["state"],
-                task.get("code", ""), task.get("detail", ""), task.get("model", ""), got,
-                task["wall_s"] if task["archives"] else "", task.get("threads", ""),
-                task.get("worker", ""), task["verified"],
-                *(task["set"][v].strip("'") for v in varied),
-            ])
+            writer.writerow(
+                [task["idx"], f"model_{task['idx']:06d}" if got else "", task["state"], task.get("code", ""), task.get("detail", ""), task.get("model", ""), got, task["wall_s"] if task["archives"] else "", task.get("threads", ""), task.get("worker", ""), task["verified"], *(task["set"][v].strip("'") for v in varied)]
+            )
 
     waiting = batch["counts"]["queued"] + batch["counts"]["running"]
-    complete = sum(1 for task in tasks if _unpacked(out / f"model_{task['idx']:06d}") == len(task["archives"])
-                   and task["archives"])
-    print(f"Fetched {fetched} new result archive(s) into {out}/; {complete} of {len(tasks)} models "
-          f"have everything computed so far; wrote {out}/manifest.csv.")
+    complete = sum(1 for task in tasks if _unpacked(out / f"model_{task['idx']:06d}") == len(task["archives"]) and task["archives"])
+    print(f"Fetched {fetched} new result archive(s) into {out}/; {complete} of {len(tasks)} models have everything computed so far; wrote {out}/manifest.csv.")
     if reply["missing"]:
-        print(f"{reply['missing']} archive(s) could not be found on any node reached just now; "
-              "run fetch again later.")
+        print(f"{reply['missing']} archive(s) could not be found on any node reached just now; run fetch again later.")
     if waiting:
         print(f"{waiting} models are still queued or running; run fetch again later.")
     elif not reply["missing"] and not batch["results_released"]:

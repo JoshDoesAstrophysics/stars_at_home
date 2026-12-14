@@ -1,11 +1,4 @@
-//! The requester's side: short-lived operations run for the `starsathome`
-//! command line tool.
-//!
-//! A requester's machine is a device of the network like any other, except
-//! that it only runs while a command does. It keeps its own validated copy
-//! of the ledger, so it trusts no node for what it is told, catches up with
-//! a few nodes at the start of each operation and passes on what it signed
-//! at the end. Every operation prints one JSON document.
+//! Requester side: short-lived operations behind the `starsathome` command line tool, each printing one JSON document.
 
 use crate::catalog::Catalog;
 use crate::crypto::{parse_hex32, Keypair, PubKey};
@@ -25,8 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long an operation waits for the first node to answer, and how much
-/// longer for the others once one has.
+/// PATIENCE: wait for the first node to answer; GRACE: extra wait for the others once one has.
 const PATIENCE: Duration = Duration::from_secs(20);
 const GRACE: Duration = Duration::from_millis(700);
 const HANG_UP: Duration = Duration::from_millis(300);
@@ -92,8 +84,7 @@ enum Op {
         #[arg(long)]
         out: PathBuf,
     },
-    /// (testing) Sign the event on standard input without checking it and
-    /// offer it to nodes, to see them refuse.
+    /// (testing) Sign the event on standard input without checking it and offer it to nodes, to see them refuse.
     #[command(hide = true)]
     OfferUnchecked {
         #[arg(long)]
@@ -132,11 +123,7 @@ fn save_account(dir: &Path, account: &Keypair) -> Result<()> {
         if have.public() == account.public() {
             return Ok(());
         }
-        bail!(
-            "this machine already uses account {}. A machine acts for one account; to switch, move {} away first",
-            have.public_hex(),
-            dir.display()
-        );
+        bail!("this machine already uses account {}. A machine acts for one account; to switch, move {} away first", have.public_hex(), dir.display());
     }
     account.save_new(&path)
 }
@@ -149,8 +136,7 @@ fn load_network(dir: &Path) -> Result<Network> {
     Network::from_raw(std::fs::read_to_string(path)?)
 }
 
-/// The batch as the tool sends it: the wire form, except that a starting
-/// file is still a path on this machine.
+/// Reads the batch from stdin; a starting file given as a path is added to `store`.
 fn read_spec(store: &PieceStore) -> Result<BatchSpec> {
     let mut doc = read_stdin()?;
     let start = doc.get_mut("start").map(Value::take).filter(|v| !v.is_null());
@@ -200,12 +186,7 @@ async fn open(dir: &Path, relay: &Relay, network: Network, extra_peers: &[String
     let ledger = Ledger::open(&dir.join("ledger.jsonl"), network)?;
     let store = PieceStore::open(&dir.join("pieces"), u64::MAX, crate::store::DEFAULT_MIN_PIECE)?;
     let net = Net::bind(key.seed(), None, relay, false).await?;
-    let opts = Options {
-        sync_interval: Duration::from_secs(1),
-        settle: Duration::ZERO,
-        store_interval: Duration::from_secs(3600),
-        is_node: false,
-    };
+    let opts = Options { sync_interval: Duration::from_secs(1), settle: Duration::ZERO, store_interval: Duration::from_secs(3600), is_node: false };
     let node = Node::new(key, ledger, store, net, opts, dir.to_path_buf());
     sync::load_peers(&node);
     for address in extra_peers {
@@ -214,7 +195,7 @@ async fn open(dir: &Path, relay: &Relay, network: Network, extra_peers: &[String
     let known = node.bootstrap.lock().unwrap().len();
     let mut reached = sync::sync_all(&node, PATIENCE, GRACE).await;
     if reached.is_empty() && known > 0 {
-        // A relay may need a moment before the first connection succeeds.
+        // relay may need a moment before the first connection works
         node.net.wait_online(Duration::from_secs(10)).await;
         node.peers.lock().unwrap().clear();
         reached = sync::sync_all(&node, PATIENCE, GRACE).await;
@@ -223,7 +204,7 @@ async fn open(dir: &Path, relay: &Relay, network: Network, extra_peers: &[String
         node.net.close(HANG_UP).await;
         bail!("could not reach any of the {known} node(s) this machine knows; is the network up, and is this machine online?");
     }
-    // Learn of the rest of the network through the first nodes, once.
+    // second pass learns the rest of the network via the first nodes
     reached.extend(sync::sync_all(&node, PATIENCE, GRACE).await);
     reached.sort();
     reached.dedup();
@@ -231,21 +212,10 @@ async fn open(dir: &Path, relay: &Relay, network: Network, extra_peers: &[String
     let said_hello = node.ledger.lock().unwrap().my_hello(&node.id).map(|d| d.account);
     match said_hello {
         Some(known) if known == account.public() => {}
-        Some(known) => bail!(
-            "this machine's device key already acts for account {}; a device cannot change account",
-            hex::encode(known)
-        ),
+        Some(known) => bail!("this machine's device key already acts for account {}; a device cannot change account", hex::encode(known)),
         None => {
             let name = std::env::var("STARSATHOME_NAME").unwrap_or_else(|_| "requester".into());
-            node.publish(Body::Hello {
-                account: account.public_hex(),
-                cert: account.certify(&network_id, &node.id),
-                role: "tool".into(),
-                name,
-                threads: 1,
-                mesa,
-                agent: AGENT.into(),
-            })?;
+            node.publish(Body::Hello { account: account.public_hex(), cert: account.certify(&network_id, &node.id), role: "tool".into(), name, threads: 1, mesa, agent: AGENT.into() })?;
         }
     }
     Ok(Session { node, account, reached, _lock: lock })
@@ -288,11 +258,7 @@ async fn join(dir: &Path, relay: &Relay, code: &str) -> Result<Value> {
     let network = if genesis_path.exists() {
         let network = load_network(dir)?;
         if network.id != network_id {
-            bail!(
-                "this machine already belongs to network {:?} ({}). Set STARSATHOME_CONFIG_DIR to another directory to join a second one",
-                network.genesis.name,
-                &network.id[..16]
-            );
+            bail!("this machine already belongs to network {:?} ({}). Set STARSATHOME_CONFIG_DIR to another directory to join a second one", network.genesis.name, &network.id[..16]);
         }
         network
     } else {
@@ -413,7 +379,7 @@ async fn with_session(args: &ToolArgs, relay: &Relay) -> Result<Value> {
                 };
                 let mut out = json!({"id": event.id_hex(), "n_tasks": spec.n_tasks()});
                 if let Some(start) = &start {
-                    // Nodes accept the file once they know the batch.
+                    // nodes accept the file only once they know the batch
                     sync::sync_all(node, PATIENCE, GRACE).await;
                     let copies = sync::push_object(node, &start.object, &session.reached).await;
                     forget_object(&node.store, &start.object);
@@ -446,8 +412,7 @@ async fn with_session(args: &ToolArgs, relay: &Relay) -> Result<Value> {
                 if *bad_signature {
                     envelope.s = "00".repeat(64);
                 }
-                let request =
-                    Request::Push { net: node.ledger.lock().unwrap().network.short.clone(), events: vec![envelope] };
+                let request = Request::Push { net: node.ledger.lock().unwrap().network.short.clone(), events: vec![envelope] };
                 let mut replies = Vec::new();
                 for peer in &session.reached {
                     replies.push(match node.net.call(peer, &request, None).await?.0 {

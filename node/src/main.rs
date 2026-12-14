@@ -1,8 +1,4 @@
-//! `starsathome-node`: one binary that is a full participant in a Stars@Home
-//! network. It keeps and validates the shared ledger, passes it on to other
-//! nodes, stores results for the network and, unless told otherwise, runs
-//! models. The requester's command line tool uses the same binary, through
-//! its `tool` subcommand, to talk to the network.
+//! `starsathome-node`: a Stars@Home network node and, via `tool`, the requester's command line client.
 
 mod catalog;
 mod crypto;
@@ -30,7 +26,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The UDP port a node uses unless told otherwise or it is taken.
 const DEFAULT_PORT: u16 = 7878;
 
 #[derive(Parser)]
@@ -46,8 +41,7 @@ enum Command {
     Run(Box<RunArgs>),
     /// Found a new network: write its rules into this node's data directory.
     Found(FoundArgs),
-    /// Print a new account credential. Give it to nodes (STARSATHOME_ACCOUNT)
-    /// and to the requester tool to make them all one account.
+    /// Print a new account credential to give to nodes (STARSATHOME_ACCOUNT) and the requester tool.
     NewAccount,
     /// Print the account credential this node works for.
     ShowAccount {
@@ -104,28 +98,22 @@ struct MesaArgs {
 struct RunArgs {
     #[command(flatten)]
     mesa: MesaArgs,
-    /// Join code from a node already in the network (repeatable, or comma
-    /// separated). Needed the first time only.
+    /// Join code from a node already in the network (repeatable or comma separated); needed the first time only.
     #[arg(long = "join", env = "STARSATHOME_JOIN", value_delimiter = ',')]
     join: Vec<String>,
-    /// A file to read join codes from, waiting for it to appear: for
-    /// several nodes started together, where one writes the code the others
-    /// need (see --share-join-code).
+    /// File to read join codes from, waiting for it to appear (pairs with --share-join-code for nodes started together).
     #[arg(long, env = "STARSATHOME_JOIN_FILE")]
     join_file: Option<PathBuf>,
     /// Also write this node's join code to this file.
     #[arg(long, env = "STARSATHOME_SHARE_JOIN_CODE")]
     share_join_code: Option<PathBuf>,
-    /// Account credential (sah_...) this node works for. Without one the
-    /// node makes its own and keeps it in its data directory.
+    /// Account credential (sah_...) this node works for; without one the node makes its own.
     #[arg(long, env = "STARSATHOME_ACCOUNT", hide_env_values = true)]
     account: Option<String>,
-    /// UDP address to use [default: port 7878 on every interface, or any
-    /// free port if that one is taken].
+    /// UDP address to use [default: port 7878 on every interface, or any free port if that one is taken].
     #[arg(long, env = "STARSATHOME_BIND")]
     bind: Option<String>,
-    /// Relay servers that help nodes behind routers find each other:
-    /// default (public ones), disabled, or the URL of your own.
+    /// Relay servers that help nodes behind routers find each other: default (public ones), disabled, or the URL of your own.
     #[arg(long, env = "STARSATHOME_RELAY", default_value = "default")]
     relay: String,
     /// Disk space offered to the network for keeping results, in GB.
@@ -158,8 +146,7 @@ struct RunArgs {
     /// Seconds between checks of what this node should be storing.
     #[arg(long, env = "STARSATHOME_STORE_SECONDS", default_value_t = 30.0)]
     store_seconds: f64,
-    /// With --storage-gb 0: seconds to wait, before exiting, for other
-    /// nodes to take over what this node computed.
+    /// With --storage-gb 0: seconds to wait before exiting for other nodes to take over what this node computed.
     #[arg(long, env = "STARSATHOME_DRAIN_SECONDS", default_value_t = 300.0)]
     drain_seconds: f64,
     /// Smallest piece results are cut into, in KiB (testing only).
@@ -212,15 +199,14 @@ fn runner_config(mesa: &MesaArgs) -> Result<runner::RunnerConfig> {
     let version = genesis::normalize_version(&mesa_version(&mesa_dir)?);
     let caches = mesa.caches_dir.clone().unwrap_or_else(|| data_dir.join("caches"));
     std::fs::create_dir_all(&caches)?;
-    let threads =
-        mesa.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() as u32).min(4));
+    let threads = mesa.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get() as u32).min(4));
     if threads == 0 || threads > 1024 {
         bail!("--threads must be between 1 and 1024");
     }
     Ok(runner::RunnerConfig {
         mesa_dir,
         star_exe,
-        // MESA's caches are only valid for the release that wrote them.
+        // caches are only valid for the MESA release that wrote them
         caches_dir: caches.canonicalize()?.join(format!("mesa-{version}")),
         runs_dir: data_dir.join("runs"),
         threads,
@@ -231,10 +217,7 @@ fn runner_config(mesa: &MesaArgs) -> Result<runner::RunnerConfig> {
 
 fn mesa_version(mesa_dir: &Path) -> Result<String> {
     let path = mesa_dir.join("data/version_number");
-    Ok(std::fs::read_to_string(&path)
-        .with_context(|| format!("reading {} (is MESA_DIR right?)", path.display()))?
-        .trim()
-        .to_string())
+    Ok(std::fs::read_to_string(&path).with_context(|| format!("reading {} (is MESA_DIR right?)", path.display()))?.trim().to_string())
 }
 
 fn found(args: FoundArgs) -> Result<()> {
@@ -255,10 +238,7 @@ fn found(args: FoundArgs) -> Result<()> {
     let network = genesis::Network::from_raw(raw.clone())?;
     std::fs::write(&path, raw)?;
     println!("Founded network {:?}: {}", network.genesis.name, network.id);
-    println!(
-        "Its rules are in {}. Start the node with `run`; it prints the join code to give to others.",
-        path.display()
-    );
+    println!("Its rules are in {}. Start the node with `run`; it prints the join code to give to others.", path.display());
     Ok(())
 }
 
@@ -270,8 +250,7 @@ async fn selftest(mesa: MesaArgs) -> Result<()> {
     Ok(())
 }
 
-/// The account a node works for: the one it is given, else the one it was
-/// given or made before, else a new one.
+/// Uses the given credential, else the saved one, else makes a new account.
 fn node_account(data_dir: &Path, given: Option<&str>) -> Result<Keypair> {
     let path = data_dir.join("account.key");
     let saved = if path.exists() { Some(Keypair::load(&path)?) } else { None };
@@ -296,12 +275,10 @@ fn node_account(data_dir: &Path, given: Option<&str>) -> Result<Keypair> {
 
 async fn open_endpoint(args: &RunArgs, key: &Keypair, relay: &net::Relay) -> Result<net::Net> {
     if let Some(text) = &args.bind {
-        let addr: SocketAddr =
-            text.parse().with_context(|| format!("--bind {text:?} is not an address like 0.0.0.0:7878"))?;
+        let addr: SocketAddr = text.parse().with_context(|| format!("--bind {text:?} is not an address like 0.0.0.0:7878"))?;
         return net::Net::bind(key.seed(), Some(addr), relay, true).await;
     }
-    // Hole punching works from any port; a fixed one only matters to people
-    // who forward it, so fall back quietly when another node here has it.
+    // fall back quietly to any port when another local node holds the default
     let preferred = SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT));
     match net::Net::bind(key.seed(), Some(preferred), relay, true).await {
         Ok(net) => Ok(net),
@@ -310,7 +287,7 @@ async fn open_endpoint(args: &RunArgs, key: &Keypair, relay: &net::Relay) -> Res
 }
 
 async fn run(mut args: RunArgs) -> Result<i32> {
-    // Compose files and service managers pass unset options as empty strings.
+    // compose files and service managers pass unset options as empty strings
     for option in [&mut args.account, &mut args.bind] {
         if option.as_deref().is_some_and(|value| value.trim().is_empty()) {
             *option = None;
@@ -325,7 +302,6 @@ async fn run(mut args: RunArgs) -> Result<i32> {
     std::fs::create_dir_all(&args.mesa.data_dir)?;
     let data_dir = args.mesa.data_dir.canonicalize()?;
     if let Some(file) = &args.join_file {
-        // Only a node that has no network yet needs to wait for the code.
         let must_have = !data_dir.join("genesis.json").exists() && args.join.is_empty();
         let mut told = false;
         while must_have && !file.exists() {
@@ -347,8 +323,6 @@ async fn run(mut args: RunArgs) -> Result<i32> {
     let runner_cfg = if args.no_work { None } else { Some(Arc::new(runner_config(&args.mesa)?)) };
     let net = open_endpoint(&args, &key, &relay).await?;
 
-    // Which network? The one this data directory already belongs to, else
-    // the one the join code names.
     let mut codes = Vec::new();
     for code in &args.join {
         codes.push(sync::parse_join_code(code)?);
@@ -389,75 +363,43 @@ async fn run(mut args: RunArgs) -> Result<i32> {
     let lease = network.genesis.lease_s;
     let selftest_out = network.genesis.selftest_out.clone();
     let (network_id, mesa) = (network.id.clone(), network.genesis.mesa_version.clone());
-    log(format!(
-        "{AGENT}: node {} of account {} on network {:?} ({})",
-        &key.public_hex()[..12],
-        &account.public_hex()[..12],
-        network.genesis.name,
-        &network.id[..16]
-    ));
+    log(format!("{AGENT}: node {} of account {} on network {:?} ({})", &key.public_hex()[..12], &account.public_hex()[..12], network.genesis.name, &network.id[..16]));
 
     let ledger = ledger::Ledger::open(&data_dir.join("ledger.jsonl"), network)?;
     let capacity = (args.storage_gb * (1u64 << 30) as f64) as u64;
     let store = store::PieceStore::open(&data_dir.join("pieces"), capacity, args.min_piece_kb.max(4) << 10)?;
     let sync_interval = Duration::from_secs_f64(args.sync_seconds.max(0.05));
-    let opts = Options {
-        sync_interval,
-        settle: Duration::from_secs_f64(args.settle_seconds.unwrap_or(2.0 * args.sync_seconds).max(0.0)),
-        store_interval: Duration::from_secs_f64(args.store_seconds.max(0.05)),
-        is_node: true,
-    };
+    let opts = Options { sync_interval, settle: Duration::from_secs_f64(args.settle_seconds.unwrap_or(2.0 * args.sync_seconds).max(0.0)), store_interval: Duration::from_secs_f64(args.store_seconds.max(0.05)), is_node: true };
     let node = Node::new(key, ledger, store, net, opts, data_dir.clone());
     sync::load_peers(&node);
     for (_, address) in &codes {
         node.add_bootstrap(address)?;
     }
     let sockets: Vec<String> = node.net.sockets().iter().map(|s| s.to_string()).collect();
-    log(format!(
-        "listening on UDP {}; relays: {}; offering {} of storage ({} in use)",
-        sockets.join(", "),
-        args.relay,
-        sync::human(capacity),
-        sync::human(node.store.used())
-    ));
+    log(format!("listening on UDP {}; relays: {}; offering {} of storage ({} in use)", sockets.join(", "), args.relay, sync::human(capacity), sync::human(node.store.used())));
     let server = tokio::spawn(sync::serve(node.clone()));
     let online = node.net.wait_online(Duration::from_secs(20)).await;
     if !online {
         log("no relay server answered: nodes on other networks cannot reach this one until one does");
     }
 
-    // Catch up before publishing anything: if this node lost recent events
-    // of its own in a crash, its peers still have them.
+    // catch up before publishing: peers still hold our events lost in a crash
     let known = node.bootstrap.lock().unwrap().len();
     let reached = sync::sync_all(&node, Duration::from_secs(10), Duration::from_secs(2)).await.len();
-    // Take each lock in its own statement: a guard created inside a larger
-    // expression lives until that expression ends.
+    // each lock in its own statement: a guard inside a larger expression lives to its end
     let events = node.ledger.lock().unwrap().len();
     log(format!("ledger has {events} events; {reached} of {known} known nodes reachable"));
 
     let threads = runner_cfg.as_ref().map_or(1, |c| c.threads);
     let said = node.ledger.lock().unwrap().my_hello(&node.id).map(|d| (d.account, d.name.clone(), d.threads));
     match said {
-        Some((known, _, _)) if known != account.public() => bail!(
-            "this data directory's node already works for account {}; a node cannot change account. Use a fresh data directory (or volume) for the new account",
-            hex::encode(known)
-        ),
+        Some((known, _, _)) if known != account.public() => bail!("this data directory's node already works for account {}; a node cannot change account. Use a fresh data directory (or volume) for the new account", hex::encode(known)),
         Some((_, name, said_threads)) if name == args.name && said_threads == threads => {}
         _ => {
-            node.publish(Body::Hello {
-                account: account.public_hex(),
-                cert: account.certify(&network_id, &node.id),
-                role: "node".into(),
-                name: args.name.clone(),
-                threads,
-                mesa,
-                agent: AGENT.into(),
-            })?;
+            node.publish(Body::Hello { account: account.public_hex(), cert: account.certify(&network_id, &node.id), role: "node".into(), name: args.name.clone(), threads, mesa, agent: AGENT.into() })?;
         }
     }
 
-    // Keep the join code on disk current: our address changes when the
-    // machine moves or a relay changes.
     let code_node = node.clone();
     let code_id = network_id.clone();
     let shared = args.share_join_code.clone();
@@ -484,8 +426,7 @@ async fn run(mut args: RunArgs) -> Result<i32> {
     let keeper = tokio::spawn(sync::run_store(node.clone()));
     let signal_node = node.clone();
     tokio::spawn(async move {
-        let mut term =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
         tokio::select! {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
@@ -523,27 +464,10 @@ async fn run(mut args: RunArgs) -> Result<i32> {
             if !ready {
                 exit_code = 2;
             } else {
-                let work = Arc::new(worker::WorkOptions {
-                    slots: args.slots.max(1),
-                    exit_when_idle: args.exit_when_idle.map(Duration::from_secs_f64),
-                    max_tasks: args.max_tasks,
-                    max_runtime: args.max_runtime_minutes.map(|m| Duration::from_secs_f64(m * 60.0)),
-                    name: args.name.clone(),
-                });
-                let state = Arc::new(worker::WorkState {
-                    started: Instant::now(),
-                    taken: AtomicU64::new(0),
-                    finished: AtomicU64::new(0),
-                });
-                log(format!(
-                    "ready: {} slot(s) of {} thread(s); claims renew every {}s",
-                    work.slots,
-                    cfg.threads,
-                    lease / 3
-                ));
-                let slots: Vec<_> = (0..work.slots)
-                    .map(|i| tokio::spawn(worker::slot(node.clone(), cfg.clone(), work.clone(), state.clone(), i)))
-                    .collect();
+                let work = Arc::new(worker::WorkOptions { slots: args.slots.max(1), exit_when_idle: args.exit_when_idle.map(Duration::from_secs_f64), max_tasks: args.max_tasks, max_runtime: args.max_runtime_minutes.map(|m| Duration::from_secs_f64(m * 60.0)), name: args.name.clone() });
+                let state = Arc::new(worker::WorkState { started: Instant::now(), taken: AtomicU64::new(0), finished: AtomicU64::new(0) });
+                log(format!("ready: {} slot(s) of {} thread(s); claims renew every {}s", work.slots, cfg.threads, lease / 3));
+                let slots: Vec<_> = (0..work.slots).map(|i| tokio::spawn(worker::slot(node.clone(), cfg.clone(), work.clone(), state.clone(), i))).collect();
                 for slot in slots {
                     if let Err(error) = slot.await? {
                         log(format!("{error:#}"));
@@ -555,9 +479,7 @@ async fn run(mut args: RunArgs) -> Result<i32> {
             }
         }
     }
-    // A node that offers no storage is about to take what it computed with
-    // it. Give the others time to fetch it first (not when told to stop:
-    // then there is no time, and the data stays on this disk).
+    // zero-storage node takes its results with it: let others fetch them first, unless stopping
     if !node.stopping() && capacity == 0 && node.store.used() > 0 {
         log(format!("waiting for other nodes to take over {} of results", sync::human(node.store.used())));
         let deadline = Instant::now() + Duration::from_secs_f64(args.drain_seconds);
@@ -565,14 +487,10 @@ async fn run(mut args: RunArgs) -> Result<i32> {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         if node.store.used() > 0 {
-            log(format!(
-                "{} of results were not taken over; they stay in {}",
-                sync::human(node.store.used()),
-                data_dir.display()
-            ));
+            log(format!("{} of results were not taken over; they stay in {}", sync::human(node.store.used()), data_dir.display()));
         }
     }
-    // Tell the peers what we did last (results, or models handed back).
+    // final sync tells peers our last results and handed-back models
     node.stop();
     let _ = syncer.await;
     sync::sync_all(&node, Duration::from_secs(5), Duration::from_secs(1)).await;
@@ -598,8 +516,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::ShowAccount { data_dir } => {
-            let account = Keypair::load(&data_dir.join("account.key"))
-                .context("this data directory has no account yet; it gets one the first time the node runs")?;
+            let account = Keypair::load(&data_dir.join("account.key")).context("this data directory has no account yet; it gets one the first time the node runs")?;
             eprintln!("account id: {}", account.public_hex());
             eprintln!("The line below is the credential. Whoever has it is this account; keep it private.");
             println!("{}", account.credential());
@@ -617,7 +534,7 @@ fn main() -> Result<()> {
         Command::Tool(args) => {
             let rt = runtime()?;
             let outcome = rt.block_on(tool::main(args));
-            // Do not wait for relay connections to wind down.
+            // don't wait for relay connections to wind down
             rt.shutdown_timeout(Duration::from_millis(200));
             if let Err(error) = outcome {
                 eprintln!("error: {error:#}");

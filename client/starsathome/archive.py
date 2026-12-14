@@ -1,9 +1,4 @@
-"""Result archives: one .tar.gz per model.
-
-Archives are produced on volunteers' machines, so they are unpacked as
-untrusted input: only plain files and directories with relative paths are
-accepted, and the unpacked size is capped.
-"""
+"""Safe unpacking of result archives (made on volunteers' machines, so untrusted)."""
 
 from __future__ import annotations
 
@@ -19,7 +14,7 @@ class ArchiveError(ValueError):
 
 
 def inspect_archive(path: Path, max_uncompressed: int) -> list[str]:
-    """Return member names, or raise ArchiveError if the archive is unsafe."""
+    """Member names, or ArchiveError if the archive is unsafe."""
     names = []
     total = 0
     try:

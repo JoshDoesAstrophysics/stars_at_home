@@ -1,0 +1,7 @@
+# The image needs only node/ (without build output) and docker/node/.
+*
+!node/Cargo.toml
+!node/Cargo.lock
+!node/src
+!node/catalog
+!docker/node/install_mesa.sh

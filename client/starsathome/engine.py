@@ -1,10 +1,4 @@
-"""The link between this tool and the network.
-
-Everything that touches the network (keys, signatures, the ledger, peer
-connections, transfers) is done by `starsathome-node`, the same program
-volunteers run, started here as a short-lived helper. This module finds it,
-runs one operation, and returns what it printed as JSON.
-"""
+"""Runs one operation of the `starsathome-node` helper and returns its JSON output."""
 
 from __future__ import annotations
 
@@ -18,7 +12,7 @@ from typing import Any
 
 
 class EngineError(Exception):
-    """The helper reported a problem; the message is meant for the user."""
+    """Helper failure; the message is for the user."""
 
 
 def config_dir() -> Path:
@@ -39,11 +33,7 @@ def find_engine() -> str:
     for candidate in (str(beside), shutil.which("starsathome-node")):
         if candidate and os.access(candidate, os.X_OK):
             return candidate
-    raise EngineError(
-        "cannot find the starsathome-node program. It is installed with this tool when you "
-        "`pip install` it with a Rust toolchain present; otherwise copy it out of the container "
-        "image (see docs/QUICKSTART.md) and put it on your PATH or name it in STARSATHOME_NODE."
-    )
+    raise EngineError("cannot find the starsathome-node program. It is installed with this tool when you `pip install` it with a Rust toolchain present; otherwise copy it out of the container image (see docs/QUICKSTART.md) and put it on your PATH or name it in STARSATHOME_NODE.")
 
 
 def call(*args: str, send: Any = None, progress: bool = False) -> Any:
@@ -54,7 +44,7 @@ def call(*args: str, send: Any = None, progress: bool = False) -> Any:
             command,
             input=None if send is None else json.dumps(send),
             stdout=subprocess.PIPE,
-            # Progress lines go straight to the user's terminal.
+            # progress lines go straight to the terminal
             stderr=None if progress else subprocess.PIPE,
             text=True,
             check=False,

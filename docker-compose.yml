@@ -1,23 +1,4 @@
-# A Stars@Home network on one machine, for trying things out.
-#
-#   docker compose build                    # the first build compiles MESA
-#   docker compose run --rm first found --name my-test --min-grid-size 6
-#   docker compose up -d                    # the founding node and one more
-#   docker compose up -d --scale node=4     # more nodes
-#   docker compose exec first starsathome-node join-code
-#
-# `found` writes the network's rules into the first node's volume; it is
-# done once. The last command prints the join code, which is all that a
-# requester (`starsathome join CODE`) or a volunteer on any other machine
-# (docs/VOLUNTEERS.md) needs. No ports are published: nodes reach each other
-# by hole punching, through relay servers when that fails.
-#
-# `first` is an ordinary node. The only thing special about it here is that
-# it writes its join code where the other nodes of this file can read it.
-#
-# To skip downloading MESA during the build, put mesa-26.04.1.zip and
-# mesasdk-x86_64-linux-26.6.1.tar.gz in a directory and name it in
-# MESA_DIST_DIR (see .env.example).
+# One-machine test network: `docker compose run --rm first found --name my-test --min-grid-size 6`, then `docker compose up -d [--scale node=4]`, then `docker compose exec first starsathome-node join-code`. MESA_DIST_DIR points at a directory with the MESA archives to skip the download.
 
 x-node: &node
   image: starsathome-node
@@ -54,8 +35,7 @@ services:
       <<: *settings
       STARSATHOME_NAME: "${STARSATHOME_NAME:-anonymous}"
       STARSATHOME_JOIN_FILE: /srv/starsathome/join-code
-    # Nodes on one machine share MESA's caches; each replica keeps its own
-    # device key, ledger and stored results in its own anonymous volume.
+    # anonymous volume: each replica needs its own keys and ledger, only the caches are shared
     volumes:
       - /var/lib/starsathome
       - mesa-caches:/var/lib/starsathome/caches

@@ -1,30 +1,4 @@
-"""Batch files: a base inlist plus axes of values.
-
-A batch file is TOML::
-
-    name = "fgk-main-sequence"
-    inlist = "inlist_project"        # your ordinary MESA inlist (optional)
-    max_wall_minutes = 120
-
-    [set.controls]                   # overrides applied to every model
-    mixing_length_alpha = 1.9
-
-    [[axis]]                         # every combination of axes is one model
-    controls.initial_mass = { linspace = [0.8, 1.4, 13] }
-
-    [[axis]]                         # controls on one axis vary together
-    controls.initial_z = [0.01, 0.02]
-    kap.Zbase          = [0.01, 0.02]
-
-Long models can be cut into segments that different volunteers run one after
-another (``checkpoint_every = 500`` models), and every model can start from
-a file of yours instead of from scratch (``start_model = "wd.mod"`` or
-``start_photo = "x00001200"``).
-
-This module turns that into the wire form nodes accept, in which every value
-is a Fortran token, and checks it against the network's control catalog so
-mistakes are reported before anything is signed.
-"""
+"""Turns a TOML batch file into the wire form nodes accept, checked against the control catalog."""
 
 from __future__ import annotations
 
@@ -37,8 +11,7 @@ from typing import Any
 
 from .namelist import NAMELISTS, NUMBER, InlistError, load_inlist
 
-SPEC_KEYS = {"name", "description", "inlist", "max_wall_minutes", "replication", "checkpoint_every",
-             "start_model", "start_photo", "set", "axis"}
+SPEC_KEYS = {"name", "description", "inlist", "max_wall_minutes", "replication", "checkpoint_every", "start_model", "start_photo", "set", "axis"}
 TEXT = re.compile(r"[A-Za-z0-9_.+\- ]{0,64}")
 INDEXED = re.compile(r"([a-z][a-z0-9_]*)(\(\d{1,6}(,\d{1,6})?\))?")
 KINDS = {"l": "a logical (true or false)", "n": "a number", "s": "a string"}
@@ -77,9 +50,7 @@ class Catalog:
             raise SpecError(f"{label}: cannot be set ({denied})")
         actual = token_kind(token)
         if actual is None:
-            raise SpecError(
-                f"{label} = {token}: strings may only contain letters, digits, spaces and "
-                "_ . + - (no path separators), at most 64 characters")
+            raise SpecError(f"{label} = {token}: strings may only contain letters, digits, spaces and _ . + - (no path separators), at most 64 characters")
         if actual != kind:
             raise SpecError(f"{label} = {token}: expected {KINDS[kind]}")
 
@@ -112,7 +83,7 @@ def to_token(value: Any, kind: str | None, label: str) -> str:
     if isinstance(value, float):
         return fortran_real(value)
     if isinstance(value, str):
-        # Lets a batch file say "1d-3" for a numeric control.
+        # "1d-3" passes through as a numeric token
         if kind == "n" and NUMBER.fullmatch(value.strip()):
             return value.strip()
         return f"'{value}'"
@@ -120,15 +91,13 @@ def to_token(value: Any, kind: str | None, label: str) -> str:
 
 
 def _generate(label: str, kind: str, args: Any) -> list[float]:
-    numbers = isinstance(args, list) and len(args) == 3 and all(
-        isinstance(a, (int, float)) and not isinstance(a, bool) for a in args)
+    numbers = isinstance(args, list) and len(args) == 3 and all(isinstance(a, (int, float)) and not isinstance(a, bool) for a in args)
     if not numbers:
         raise SpecError(f"{label}: {kind} takes three numbers")
     start, stop, third = (float(a) for a in args)
     if kind in ("linspace", "logspace"):
         if third != int(third) or not 1 <= third <= 1_000_000:
-            raise SpecError(
-                f"{label}: {kind} = [start, stop, n] needs a whole number n of at least 1")
+            raise SpecError(f"{label}: {kind} = [start, stop, n] needs a whole number n of at least 1")
         n = int(third)
         if kind == "logspace":
             if start <= 0 or stop <= 0:
@@ -136,18 +105,17 @@ def _generate(label: str, kind: str, args: Any) -> list[float]:
             start, stop = math.log10(start), math.log10(stop)
         points = [start] if n == 1 else [start + (stop - start) * i / (n - 1) for i in range(n)]
         if kind == "logspace":
-            points = [10.0 ** p for p in points]
+            points = [10.0**p for p in points]
     elif kind == "arange":
         if third <= 0 or stop < start:
-            raise SpecError(
-                f"{label}: arange = [start, stop, step] needs step > 0 and stop >= start")
+            raise SpecError(f"{label}: arange = [start, stop, step] needs step > 0 and stop >= start")
         n = int(math.floor((stop - start) / third + 1e-9)) + 1
         if n > 1_000_000:
             raise SpecError(f"{label}: too many values")
         points = [start + i * third for i in range(n)]
     else:
         raise SpecError(f"{label}: unknown generator {kind!r} (use linspace, logspace or arange)")
-    # Trim binary noise so values read as the requester wrote them.
+    # strips binary noise (0.1, not 0.10000000000000001)
     return [float(f"{p:.12g}") for p in points]
 
 
@@ -155,11 +123,9 @@ def _axis_values(label: str, raw: Any) -> list[Any]:
     if isinstance(raw, list):
         return raw
     if isinstance(raw, dict) and len(raw) == 1:
-        (kind, args), = raw.items()
+        ((kind, args),) = raw.items()
         return _generate(label, kind, args)
-    raise SpecError(
-        f"{label}: an axis is a list of values or one of {{linspace = [start, stop, n]}}, "
-        "{logspace = [start, stop, n]}, {arange = [start, stop, step]}")
+    raise SpecError(f"{label}: an axis is a list of values or one of {{linspace = [start, stop, n]}}, {{logspace = [start, stop, n]}}, {{arange = [start, stop, step]}}")
 
 
 def build_spec(doc: dict[str, Any], base_dir: Path, catalog: Catalog) -> dict[str, Any]:
@@ -173,12 +139,10 @@ def build_spec(doc: dict[str, Any], base_dir: Path, catalog: Catalog) -> dict[st
     wall = doc.get("max_wall_minutes", 120)
     replication = doc.get("replication", 1)
     every = doc.get("checkpoint_every", 0)
-    for label, value, least in (("max_wall_minutes", wall, 1), ("replication", replication, 1),
-                                ("checkpoint_every", every, 0)):
+    for label, value, least in (("max_wall_minutes", wall, 1), ("replication", replication, 1), ("checkpoint_every", every, 0)):
         if isinstance(value, bool) or not isinstance(value, int) or value < least:
             raise SpecError(f"{label} must be a whole number of at least {least}")
-    starts = [(kind, doc[key]) for kind, key in (("model", "start_model"), ("photo", "start_photo"))
-              if key in doc]
+    starts = [(kind, doc[key]) for kind, key in (("model", "start_model"), ("photo", "start_photo")) if key in doc]
     if len(starts) > 1:
         raise SpecError("give start_model or start_photo, not both")
     start = None
@@ -211,8 +175,7 @@ def build_spec(doc: dict[str, Any], base_dir: Path, catalog: Catalog) -> dict[st
         raise SpecError("[set] holds one table per namelist, for example [set.controls]")
     for namelist, table in overrides.items():
         if namelist not in NAMELISTS:
-            raise SpecError(
-                f"[set.{namelist}]: unknown namelist (use star_job, eos, kap or controls)")
+            raise SpecError(f"[set.{namelist}]: unknown namelist (use star_job, eos, kap or controls)")
         for control, value in table.items():
             control = control.lower()
             label = f"{namelist}.{control}"
@@ -224,8 +187,7 @@ def build_spec(doc: dict[str, Any], base_dir: Path, catalog: Catalog) -> dict[st
     axes = []
     for number, axis in enumerate(axes_doc):
         variables = []
-        # `controls.x = [...]` arrives nested; `"controls.x(1)" = [...]`
-        # arrives as one quoted key. Accept both.
+        # accepts nested controls.x and a quoted "controls.x(1)" key
         nested: dict[str, Any] = {}
         for key, value in axis.items():
             if "." in key and not isinstance(value, dict):
@@ -237,9 +199,7 @@ def build_spec(doc: dict[str, Any], base_dir: Path, catalog: Catalog) -> dict[st
                 nested[key] = value
         for namelist, table in nested.items():
             if not isinstance(table, dict):
-                raise SpecError(
-                    f"axis {number}: write controls as namelist.control, e.g. "
-                    "controls.initial_mass")
+                raise SpecError(f"axis {number}: write controls as namelist.control, e.g. controls.initial_mass")
             for control, raw in table.items():
                 control = control.lower()
                 label = f"{namelist}.{control}"
@@ -251,12 +211,9 @@ def build_spec(doc: dict[str, Any], base_dir: Path, catalog: Catalog) -> dict[st
         lengths = {len(v["values"]) for v in variables}
         if len(lengths) != 1:
             detail = ", ".join(f"{v['ns']}.{v['name']} has {len(v['values'])}" for v in variables)
-            raise SpecError(
-                f"axis {number}: controls on one axis vary together and need equally many "
-                f"values ({detail})")
+            raise SpecError(f"axis {number}: controls on one axis vary together and need equally many values ({detail})")
         axes.append(variables)
 
-    # Check everything locally so mistakes come back with helpful messages.
     for namelist, table in base.items():
         for control, token in table.items():
             catalog.check(namelist, control, token)
@@ -273,8 +230,7 @@ def build_spec(doc: dict[str, Any], base_dir: Path, catalog: Catalog) -> dict[st
         "checkpoint_every": every,
         "base": {namelist: table for namelist, table in base.items() if table},
         "axes": axes,
-        # Not part of the wire form: the tool uploads the file and replaces
-        # this with a description of the uploaded pieces.
+        # not in the wire form: the engine replaces it with the uploaded pieces
         "start": start,
     }
 

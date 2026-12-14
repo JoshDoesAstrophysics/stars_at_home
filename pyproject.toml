@@ -1,6 +1,4 @@
-# One `pip install .` gives a requester both halves of the tool: the Python
-# command line (client/starsathome) and the starsathome-node program it uses
-# to talk to the network (node/, Rust). Building needs a Rust toolchain.
+# `pip install .` builds both the Python tool (client/) and the starsathome-node program (node/, needs Rust).
 [build-system]
 requires = ["setuptools>=68", "setuptools-rust>=1.9"]
 build-backend = "setuptools.build_meta"
@@ -37,8 +35,15 @@ markers = [
 ]
 
 [tool.ruff]
-line-length = 110
+line-length = 320
 src = ["client", "tests"]
+
+[tool.ruff.format]
+skip-magic-trailing-comma = true
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+split-on-trailing-comma = false

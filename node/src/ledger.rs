@@ -1,14 +1,4 @@
-//! The ledger: every node's validated copy of the shared event log, and the
-//! queue state derived from it.
-//!
-//! There is no leader and no global order. Each node accepts an event only
-//! if it is correctly signed, extends its author's chain, and everything it
-//! depends on is already present; rules of acceptance only ever depend on
-//! events that exist, never on events that are absent, so all nodes converge
-//! on the same set. The queue (who holds which model, what is finished,
-//! whose turn it is, which data must be kept) is then a pure function of
-//! that set and the clock, with deterministic tie-breaks, so nodes that hold
-//! the same events agree.
+//! Each node's validated copy of the shared event log, and the queue state derived from it.
 
 use crate::catalog::Catalog;
 use crate::crypto::{device_message, parse_hex32, parse_hex64, verify, Id, Keypair, PubKey};
@@ -23,17 +13,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// How far ahead of our clock an event's timestamp may be.
+/// Seconds an event's timestamp may run ahead of our clock.
 pub const MAX_FUTURE_S: u64 = 120;
-/// How many claimable models a worker chooses between at random, which
-/// keeps workers that ask at the same moment from colliding.
+/// Claimable models a worker picks between at random, so simultaneous askers don't collide.
 const PICK_WINDOW: usize = 8;
 
 #[derive(Debug, PartialEq)]
 pub enum Reject {
     /// Not acceptable yet (a dependency is missing); offer it again later.
     Retry(String),
-    /// Never acceptable.
     Invalid(String),
 }
 
@@ -75,14 +63,7 @@ pub enum TaskState {
 }
 
 impl TaskState {
-    pub const ALL: [TaskState; 6] = [
-        TaskState::Queued,
-        TaskState::Running,
-        TaskState::Done,
-        TaskState::TimedOut,
-        TaskState::Failed,
-        TaskState::Cancelled,
-    ];
+    pub const ALL: [TaskState; 6] = [TaskState::Queued, TaskState::Running, TaskState::Done, TaskState::TimedOut, TaskState::Failed, TaskState::Cancelled];
     pub fn as_str(self) -> &'static str {
         match self {
             TaskState::Queued => "queued",
@@ -109,7 +90,7 @@ pub struct Run {
 #[derive(Debug)]
 pub struct ResultFact {
     pub worker: PubKey,
-    /// The account the worker acts for; results agree across accounts.
+    /// Account the worker acts for; agreement counts accounts, not devices.
     pub account: PubKey,
     pub ts: u64,
     pub id: Id,
@@ -126,9 +107,7 @@ pub struct ResultFact {
 }
 
 impl ResultFact {
-    /// Results agree when they ended the same way with the same output.
-    /// Partial output at a time limit depends on machine speed, so timed-out
-    /// and failed runs agree on the outcome alone.
+    /// Timed-out and failed runs agree on the outcome alone, since partial output depends on machine speed.
     fn agreement_key(&self) -> (Outcome, &str) {
         match self.outcome {
             Outcome::Done | Outcome::Checkpoint => (self.outcome, self.out.as_str()),
@@ -137,7 +116,6 @@ impl ResultFact {
     }
 }
 
-/// What is known about one segment of one model.
 #[derive(Default, Debug)]
 pub struct SegFacts {
     pub runs: Vec<Run>,
@@ -156,7 +134,7 @@ pub struct TaskStatus<'a> {
     pub seg: u32,
     /// The agreed checkpoints so far, one per completed segment.
     pub chain: Vec<&'a ResultFact>,
-    /// The agreed result of the last segment, once the model has ended.
+    /// Agreed result of the last segment, once the model has ended.
     pub canonical: Option<&'a ResultFact>,
     pub agree: u32,
     pub attempts: u32,
@@ -183,30 +161,13 @@ struct SegStatus<'a> {
     no_agreement: bool,
 }
 
-/// Where one segment stands. Only results that started from the agreed
-/// checkpoint `from` count, and an account counts once however many of its
-/// devices report.
-fn seg_status<'a>(
-    seg: Option<&'a SegFacts>,
-    from: &str,
-    replication: usize,
-    max_attempts: usize,
-    live: bool,
-    now: u64,
-) -> SegStatus<'a> {
+/// Only results that started from checkpoint `from` count, and each account counts once.
+fn seg_status<'a>(seg: Option<&'a SegFacts>, from: &str, replication: usize, max_attempts: usize, live: bool, now: u64) -> SegStatus<'a> {
     let Some(seg) = seg else {
-        return SegStatus {
-            best: None,
-            finished: false,
-            holders: Vec::new(),
-            active: 0,
-            slots: if live { replication } else { 0 },
-            abandoned: false,
-            no_agreement: false,
-        };
+        return SegStatus { best: None, finished: false, holders: Vec::new(), active: 0, slots: if live { replication } else { 0 }, abandoned: false, no_agreement: false };
     };
     let results: Vec<&ResultFact> = seg.results.iter().filter(|r| r.from == from).collect();
-    // The largest group of agreeing results; ties go to the earliest result.
+    // ties go to the earliest result so every node picks the same
     let mut best: Option<(&ResultFact, usize)> = None;
     for result in &results {
         let group = || results.iter().filter(|r| r.agreement_key() == result.agreement_key());
@@ -235,16 +196,8 @@ fn seg_status<'a>(
     SegStatus { best, finished, holders, active, slots, abandoned: gave_up && !no_agreement, no_agreement }
 }
 
-/// Derive a model's state from the facts recorded about it: follow the
-/// agreed checkpoints from the first segment to the one in progress.
-pub fn task_status(
-    facts: Option<&TaskFacts>,
-    replication: u32,
-    max_attempts: u32,
-    max_segments: u32,
-    live: bool,
-    now: u64,
-) -> TaskStatus<'_> {
+/// Follows the agreed checkpoints from the first segment to the one in progress.
+pub fn task_status(facts: Option<&TaskFacts>, replication: u32, max_attempts: u32, max_segments: u32, live: bool, now: u64) -> TaskStatus<'_> {
     let replication = replication.max(1) as usize;
     let attempts = facts.map_or(0, |f| f.segs.values().map(|s| s.runs.len()).sum::<usize>()) as u32;
     let mut chain: Vec<&ResultFact> = Vec::new();
@@ -254,18 +207,7 @@ pub fn task_status(
         let facts = facts.and_then(|f| f.segs.get(&seg));
         let status = seg_status(facts, from, replication, max_attempts as usize, live, now);
         let agree = status.best.map_or(0, |b| b.1) as u32;
-        let ended = move |state, note, canonical, chain| TaskStatus {
-            state,
-            seg,
-            chain,
-            canonical,
-            agree,
-            attempts,
-            holders: Vec::new(),
-            active: 0,
-            slots: 0,
-            note,
-        };
+        let ended = move |state, note, canonical, chain| TaskStatus { state, seg, chain, canonical, agree, attempts, holders: Vec::new(), active: 0, slots: 0, note };
         if status.finished {
             let result = status.best.expect("finished implies a result").0;
             return match result.outcome {
@@ -278,9 +220,7 @@ pub fn task_status(
                     ended(TaskState::Failed, "the model needs more segments than this network allows", None, chain)
                 }
                 Outcome::Done => ended(TaskState::Done, "", Some(result), chain),
-                Outcome::TimedOut => {
-                    ended(TaskState::TimedOut, "reached the batch wall-time limit", Some(result), chain)
-                }
+                Outcome::TimedOut => ended(TaskState::TimedOut, "reached the batch wall-time limit", Some(result), chain),
                 Outcome::Failed => ended(TaskState::Failed, "", Some(result), chain),
             };
         }
@@ -295,27 +235,15 @@ pub fn task_status(
         } else {
             (TaskState::Queued, "")
         };
-        return TaskStatus {
-            state,
-            seg,
-            chain,
-            canonical: None,
-            agree,
-            attempts,
-            holders: status.holders,
-            active: status.active,
-            slots: status.slots,
-            note,
-        };
+        return TaskStatus { state, seg, chain, canonical: None, agree, attempts, holders: status.holders, active: status.active, slots: status.slots, note };
     }
 }
 
 pub struct Batch {
     pub id: Id,
-    /// The device that submitted the batch, and the account it acts for.
+    /// Submitting device; `owner` is the account it acts for.
     pub author: PubKey,
     pub owner: PubKey,
-    /// Position of the submission in its author's chain.
     seq: u64,
     pub ts: u64,
     pub spec: BatchSpec,
@@ -328,10 +256,9 @@ pub struct Batch {
     scan_from: u32,
 }
 
-/// A device that has introduced itself.
 pub struct DeviceInfo {
     pub account: PubKey,
-    /// Nodes keep data and may run models; tools only make requests.
+    /// Nodes keep data and run models; tools only make requests.
     pub is_node: bool,
     pub name: String,
     pub threads: u32,
@@ -359,16 +286,13 @@ fn decayed(by_hour: &BTreeMap<u64, f64>, now: u64, half_life: f64) -> f64 {
         .sum()
 }
 
-/// A piece of data the network should be keeping.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WantedPiece {
     pub size: u64,
-    /// The device that made it, which has it unless it ran out of room.
+    /// The device that made it; it has it unless it ran out of room.
     pub producer: PubKey,
 }
 
-/// A checkpoint a segment can start from: the output digest and model
-/// number it stands for, the data, and the device that made it.
 pub struct Checkpoint {
     pub out: String,
     pub model: u64,
@@ -376,12 +300,9 @@ pub struct Checkpoint {
     pub producer: PubKey,
 }
 
-/// What a worker needs to know to run the next segment of a model.
 pub struct SegmentStart {
     pub seg: u32,
-    /// The checkpoints of every result that agreed on the segment before;
-    /// empty for the first segment. They stand for the same model, but each
-    /// was written by a different worker.
+    /// Checkpoints of every result that agreed on the previous segment; empty for the first.
     pub from: Vec<Checkpoint>,
 }
 
@@ -401,15 +322,7 @@ fn printable(text: &str, max: usize) -> bool {
 
 impl Ledger {
     pub fn in_memory(network: Network) -> Ledger {
-        Ledger {
-            network,
-            log: None,
-            chains: HashMap::new(),
-            count: 0,
-            devices: HashMap::new(),
-            batches: HashMap::new(),
-            accounts: HashMap::new(),
-        }
+        Ledger { network, log: None, chains: HashMap::new(), count: 0, devices: HashMap::new(), batches: HashMap::new(), accounts: HashMap::new() }
     }
 
     /// Open the on-disk log, replaying whatever is there.
@@ -418,8 +331,7 @@ impl Ledger {
         if path.exists() {
             for (number, line) in BufReader::new(File::open(path)?).lines().enumerate() {
                 let line = line?;
-                // A crash can leave a partial last line; anything lost is
-                // fetched again from peers.
+                // crash can leave a partial last line; peers resend what's lost
                 let Ok(envelope) = serde_json::from_str::<Envelope>(&line) else {
                     eprintln!("ledger: ignoring unreadable line {} of {}", number + 1, path.display());
                     continue;
@@ -431,7 +343,7 @@ impl Ledger {
         }
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
         if file.metadata()?.len() > 0 {
-            // Make sure the next event starts on a fresh line.
+            // a partial last line would otherwise glue onto the next event
             let text = std::fs::read(path)?;
             if text.last() != Some(&b'\n') {
                 file.write_all(b"\n")?;
@@ -459,11 +371,7 @@ impl Ledger {
         let have = chain.map_or(0, |c| c.len() as u64);
         if event.seq <= have {
             let known = &chain.expect("chain exists")[(event.seq - 1) as usize];
-            return if known.id == event.id {
-                Ok(Accepted::Duplicate)
-            } else {
-                Err(Reject::Invalid("the author already published a different event with this number".into()))
-            };
+            return if known.id == event.id { Ok(Accepted::Duplicate) } else { Err(Reject::Invalid("the author already published a different event with this number".into())) };
         }
         if event.seq != have + 1 {
             return Err(Reject::Retry(format!("earlier events of this author are missing (have {have})")));
@@ -494,9 +402,7 @@ impl Ledger {
         Ok(Accepted::New(event))
     }
 
-    /// Accept a group of events from a peer. Events that depend on others in
-    /// the same group (a claim and the batch it names, say) are retried
-    /// until nothing more can be accepted.
+    /// Accept a group of events from a peer, retrying those that depend on others in the same group.
     pub fn accept_many(&mut self, envelopes: &[Envelope], now: u64) -> Vec<Result<Accepted, Reject>> {
         let mut results: Vec<Option<Result<Accepted, Reject>>> = envelopes.iter().map(|_| None).collect();
         loop {
@@ -529,8 +435,7 @@ impl Ledger {
         self.devices.get(device).map(|d| d.account)
     }
 
-    /// The rules for each kind of event. Everything checked here is either
-    /// inside the event or in events it depends on.
+    /// The rules per event kind; may only look at the event itself and events it depends on.
     fn check(&self, event: &Event) -> Result<(), Reject> {
         let invalid = |message: &str| Err(Reject::Invalid(message.to_string()));
         let author = &event.author;
@@ -543,12 +448,7 @@ impl Ledger {
         let (Some(account), Some(cert)) = (parse_hex32(account), parse_hex64(cert)) else {
             return invalid("malformed hello");
         };
-        let fields_ok = !name.trim().is_empty()
-            && printable(name, 64)
-            && printable(mesa, 32)
-            && printable(agent, 48)
-            && (1..=1024).contains(threads)
-            && matches!(role.as_str(), "node" | "tool");
+        let fields_ok = !name.trim().is_empty() && printable(name, 64) && printable(mesa, 32) && printable(agent, 48) && (1..=1024).contains(threads) && matches!(role.as_str(), "node" | "tool");
         if !fields_ok {
             return invalid("malformed hello");
         }
@@ -596,22 +496,7 @@ impl Ledger {
                     return invalid("release without a matching claim");
                 }
             }
-            Body::TaskResult {
-                batch,
-                idx,
-                seg,
-                run,
-                outcome,
-                code,
-                model,
-                out,
-                from,
-                archive,
-                checkpoint,
-                wall_s,
-                threads,
-                detail,
-            } => {
+            Body::TaskResult { batch, idx, seg, run, outcome, code, model, out, from, archive, checkpoint, wall_s, threads, detail } => {
                 let batch = self.batch_ref(batch)?;
                 if !self.has_run(batch, *idx, *seg, author, *run) {
                     return invalid("result without a matching claim");
@@ -624,23 +509,12 @@ impl Ledger {
                     "" => !needed,
                     other => parse_hex32(other).is_some(),
                 };
-                let fields_ok = digest_ok(out, is_checkpoint)
-                    && digest_ok(from, *seg > 0)
-                    && (*seg > 0 || from.is_empty())
-                    && is_checkpoint == checkpoint.is_some()
-                    && (!is_checkpoint || batch.spec.checkpoint_every > 0)
-                    && *model <= i32::MAX as u64
-                    && printable(code, 100)
-                    && printable(detail, 600)
-                    && (1..=1024).contains(threads)
-                    && *wall_s <= batch.spec.max_wall_s + 3600;
+                let fields_ok = digest_ok(out, is_checkpoint) && digest_ok(from, *seg > 0) && (*seg > 0 || from.is_empty()) && is_checkpoint == checkpoint.is_some() && (!is_checkpoint || batch.spec.checkpoint_every > 0) && *model <= i32::MAX as u64 && printable(code, 100) && printable(detail, 600) && (1..=1024).contains(threads) && *wall_s <= batch.spec.max_wall_s + 3600;
                 if !fields_ok {
                     return invalid("malformed result");
                 }
                 for object in std::iter::once(archive).chain(checkpoint) {
-                    object
-                        .check(genesis.max_result_bytes)
-                        .map_err(|e| Reject::Invalid(format!("malformed result: {e}")))?;
+                    object.check(genesis.max_result_bytes).map_err(|e| Reject::Invalid(format!("malformed result: {e}")))?;
                 }
             }
         }
@@ -652,35 +526,11 @@ impl Ledger {
         let batch_of = |id: &String| parse_hex32(id).expect("checked");
         match &event.body {
             Body::Hello { account, role, name, threads, .. } => {
-                self.devices.insert(
-                    author,
-                    DeviceInfo {
-                        account: parse_hex32(account).expect("checked"),
-                        is_node: role == "node",
-                        name: name.clone(),
-                        threads: *threads,
-                        last_ts: event.ts,
-                    },
-                );
+                self.devices.insert(author, DeviceInfo { account: parse_hex32(account).expect("checked"), is_node: role == "node", name: name.clone(), threads: *threads, last_ts: event.ts });
             }
             Body::Submit { spec } => {
                 let n = spec.n_tasks() as u32;
-                self.batches.insert(
-                    event.id,
-                    Batch {
-                        id: event.id,
-                        author,
-                        owner: self.account_of(&author).expect("checked"),
-                        seq: event.seq,
-                        ts: event.ts,
-                        spec: spec.clone(),
-                        n,
-                        cancelled: false,
-                        released: false,
-                        tasks: HashMap::new(),
-                        scan_from: 0,
-                    },
-                );
+                self.batches.insert(event.id, Batch { id: event.id, author, owner: self.account_of(&author).expect("checked"), seq: event.seq, ts: event.ts, spec: spec.clone(), n, cancelled: false, released: false, tasks: HashMap::new(), scan_from: 0 });
             }
             Body::Cancel { batch } => {
                 if let Some(batch) = self.batches.get_mut(&batch_of(batch)) {
@@ -697,14 +547,7 @@ impl Ledger {
                 let facts = batch.tasks.entry(*idx).or_default().segs.entry(*seg).or_default();
                 match facts.runs.iter_mut().find(|r| r.worker == author && r.run == *run) {
                     Some(existing) => existing.expires = existing.expires.max(*expires),
-                    None => facts.runs.push(Run {
-                        worker: author,
-                        run: *run,
-                        first_ts: event.ts,
-                        first_id: event.id,
-                        expires: *expires,
-                        released: false,
-                    }),
+                    None => facts.runs.push(Run { worker: author, run: *run, first_ts: event.ts, first_id: event.id, expires: *expires, released: false }),
                 }
             }
             Body::Release { batch, idx, seg, run } => {
@@ -715,43 +558,13 @@ impl Ledger {
                     }
                 }
             }
-            Body::TaskResult {
-                batch,
-                idx,
-                seg,
-                outcome,
-                code,
-                model,
-                out,
-                from,
-                archive,
-                checkpoint,
-                wall_s,
-                threads,
-                detail,
-                ..
-            } => {
+            Body::TaskResult { batch, idx, seg, outcome, code, model, out, from, archive, checkpoint, wall_s, threads, detail, .. } => {
                 let account = self.account_of(&author).expect("checked");
                 let batch = self.batches.get_mut(&batch_of(batch)).expect("checked");
                 let requester = batch.owner;
                 let facts = batch.tasks.entry(*idx).or_default().segs.entry(*seg).or_default();
                 if !facts.results.iter().any(|r| r.worker == author) {
-                    facts.results.push(ResultFact {
-                        worker: author,
-                        account,
-                        ts: event.ts,
-                        id: event.id,
-                        outcome: Outcome::parse(outcome).expect("checked"),
-                        code: code.clone(),
-                        model: *model,
-                        out: out.clone(),
-                        from: from.clone(),
-                        archive: archive.clone(),
-                        checkpoint: checkpoint.clone(),
-                        wall_s: *wall_s,
-                        threads: *threads,
-                        detail: detail.clone(),
-                    });
+                    facts.results.push(ResultFact { worker: author, account, ts: event.ts, id: event.id, outcome: Outcome::parse(outcome).expect("checked"), code: code.clone(), model: *model, out: out.clone(), from: from.clone(), archive: archive.clone(), checkpoint: checkpoint.clone(), wall_s: *wall_s, threads: *threads, detail: detail.clone() });
                     let core_s = *wall_s as f64 * *threads as f64;
                     let hour = event.ts / 3600;
                     let giver = self.accounts.entry(account).or_default();
@@ -770,7 +583,6 @@ impl Ledger {
         }
     }
 
-    /// Sign and add the next event of our own chain.
     pub fn publish(&mut self, key: &Keypair, body: &Body, now: u64) -> Result<Arc<Event>, Reject> {
         let author = key.public();
         let last = self.chains.get(&author).and_then(|c| c.last());
@@ -780,8 +592,7 @@ impl Ledger {
         match self.accept(&envelope, now)? {
             Accepted::New(event) => {
                 if let Some(log) = &self.log {
-                    // Our own events must survive a crash, or we would later
-                    // reuse a sequence number and fork our chain.
+                    // fsync: a lost own event would reuse its seq and fork our chain
                     let _ = log.sync_data();
                 }
                 Ok(event)
@@ -789,8 +600,6 @@ impl Ledger {
             Accepted::Duplicate => Err(Reject::Invalid("duplicate of our own event".into())),
         }
     }
-
-    // ------------------------------------------------------------ syncing
 
     /// How many events we hold from each author.
     pub fn heads(&self) -> BTreeMap<String, u64> {
@@ -805,11 +614,7 @@ impl Ledger {
     /// The event by another author that `event` cannot be accepted without.
     fn dependency(&self, event: &Event) -> Option<(PubKey, u64)> {
         match &event.body {
-            Body::Cancel { batch: id }
-            | Body::ReleaseResults { batch: id }
-            | Body::Claim { batch: id, .. }
-            | Body::Release { batch: id, .. }
-            | Body::TaskResult { batch: id, .. } => {
+            Body::Cancel { batch: id } | Body::ReleaseResults { batch: id } | Body::Claim { batch: id, .. } | Body::Release { batch: id, .. } | Body::TaskResult { batch: id, .. } => {
                 let batch = self.batches.get(&parse_hex32(id)?)?;
                 Some((batch.author, batch.seq))
             }
@@ -817,9 +622,7 @@ impl Ledger {
         }
     }
 
-    /// Events a peer with the given heads lacks, in an order the peer can
-    /// accept one by one: each author's events in sequence, oldest first,
-    /// and never before the event they depend on.
+    /// Events a peer with the given heads lacks, ordered so the peer can accept them one by one.
     pub fn missing_for(&self, heads: &HashMap<String, u64>, max_events: usize, max_bytes: usize) -> Vec<Envelope> {
         let mut sent: HashMap<PubKey, u64> = HashMap::new();
         let mut waiting: Vec<&Arc<Event>> = Vec::new();
@@ -833,13 +636,7 @@ impl Ledger {
         let mut out = Vec::new();
         let mut bytes = 0;
         while out.len() < max_events {
-            let ready = waiting
-                .iter()
-                .enumerate()
-                .filter(|(_, event)| {
-                    self.dependency(event).is_none_or(|(author, seq)| sent.get(&author).copied().unwrap_or(0) >= seq)
-                })
-                .min_by_key(|(_, event)| (event.ts, event.author));
+            let ready = waiting.iter().enumerate().filter(|(_, event)| self.dependency(event).is_none_or(|(author, seq)| sent.get(&author).copied().unwrap_or(0) >= seq)).min_by_key(|(_, event)| (event.ts, event.author));
             let Some((at, event)) = ready.map(|(at, event)| (at, *event)) else {
                 break;
             };
@@ -859,16 +656,13 @@ impl Ledger {
         out
     }
 
-    // -------------------------------------------------------------- views
-
     fn status_of<'a>(&self, batch: &'a Batch, idx: u32, now: u64) -> TaskStatus<'a> {
         let genesis = &self.network.genesis;
         let facts = batch.tasks.get(&idx);
         task_status(facts, batch.spec.replication, genesis.max_attempts, genesis.max_segments, !batch.cancelled, now)
     }
 
-    /// Does `worker`'s run still hold this segment? False once the batch is
-    /// cancelled, the segment is finished, or an earlier claim wins.
+    /// False once the batch is cancelled, the segment is finished, or an earlier claim wins.
     pub fn holds(&self, batch: &Id, idx: u32, seg: u32, worker: &PubKey, run: u64, now: u64) -> bool {
         let Some(batch) = self.batches.get(batch) else {
             return false;
@@ -877,18 +671,12 @@ impl Ledger {
         status.seg == seg && status.holders.iter().any(|r| r.worker == *worker && r.run == run)
     }
 
-    /// The results that agree with the agreed result of a finished segment.
-    fn agreeing<'a>(
-        batch: &'a Batch,
-        idx: u32,
-        seg: u32,
-        agreed: &'a ResultFact,
-    ) -> impl Iterator<Item = &'a ResultFact> {
+    /// Results agreeing with the agreed result of a finished segment.
+    fn agreeing<'a>(batch: &'a Batch, idx: u32, seg: u32, agreed: &'a ResultFact) -> impl Iterator<Item = &'a ResultFact> {
         let results = batch.tasks.get(&idx).and_then(|t| t.segs.get(&seg)).into_iter().flat_map(|s| &s.results);
         results.filter(move |r| r.from == agreed.from && r.agreement_key() == agreed.agreement_key())
     }
 
-    /// Where the next segment of a model starts from.
     pub fn segment_start(&self, batch: &Id, idx: u32, now: u64) -> Option<SegmentStart> {
         let batch = self.batches.get(batch)?;
         let status = self.status_of(batch, idx, now);
@@ -909,21 +697,15 @@ impl Ledger {
 
     fn net_usage(&self, account: &PubKey, now: u64) -> f64 {
         let half_life = self.network.genesis.fairshare_half_life_s as f64;
-        self.accounts.get(account).map_or(0.0, |a| {
-            decayed(&a.consumed_by_hour, now, half_life) - decayed(&a.contributed_by_hour, now, half_life)
-        })
+        self.accounts.get(account).map_or(0.0, |a| decayed(&a.consumed_by_hour, now, half_life) - decayed(&a.contributed_by_hour, now, half_life))
     }
 
-    /// Choose the segment `me` should run next, or `None` if nothing suits.
-    ///
-    /// The requester served is the one with the least recent net use
-    /// (compute received minus compute contributed, both fading with a
-    /// half-life, plus what is reserved by models running right now).
+    /// Next segment for `me`, taken from the requester with the least recent net use.
     pub fn pick(&mut self, me: &PubKey, now: u64, time_left: Option<u64>) -> Option<(Id, u32, u32)> {
         let my_account = self.account_of(me)?;
         let lease = self.network.genesis.lease_s as f64;
         let mut reserved: HashMap<PubKey, f64> = HashMap::new();
-        // Per batch with something to run: owner, age, id, (model, segment) choices.
+        // (owner, submitted ts, batch id, (model, segment) options)
         type Candidate = (PubKey, u64, Id, Vec<(u32, u32)>);
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut cursors: Vec<(Id, u32)> = Vec::new();
@@ -955,13 +737,9 @@ impl Ledger {
                     continue;
                 }
                 contiguous = false;
-                // One account cannot confirm its own result, and one device
-                // does not take the same segment twice.
+                // can't confirm own result; a device never retakes a segment
                 let facts = batch.tasks.get(&idx).and_then(|t| t.segs.get(&status.seg));
-                let mine = facts.is_some_and(|f| {
-                    f.results.iter().any(|r| r.account == my_account)
-                        || f.runs.iter().any(|r| r.worker == *me && !r.released && r.expires > now)
-                });
+                let mine = facts.is_some_and(|f| f.results.iter().any(|r| r.account == my_account) || f.runs.iter().any(|r| r.worker == *me && !r.released && r.expires > now));
                 if !mine && status.active < status.slots {
                     options.push((idx, status.seg));
                     if options.len() == PICK_WINDOW {
@@ -980,9 +758,7 @@ impl Ledger {
             }
         }
         let usage = |who: &PubKey| self.net_usage(who, now) + reserved.get(who).copied().unwrap_or(0.0);
-        let (_, _, id, options) = candidates
-            .iter()
-            .min_by(|a, b| usage(&a.0).total_cmp(&usage(&b.0)).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))))?;
+        let (_, _, id, options) = candidates.iter().min_by(|a, b| usage(&a.0).total_cmp(&usage(&b.0)).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))))?;
         let (idx, seg) = options[rand::random_range(0..options.len())];
         Some((*id, idx, seg))
     }
@@ -1053,19 +829,9 @@ impl Ledger {
                 skipped += 1;
                 continue;
             }
-            let set: BTreeMap<String, &str> = batch
-                .spec
-                .varied(idx)
-                .into_iter()
-                .map(|(var, token)| (format!("{}.{}", var.ns, var.name), token))
-                .collect();
-            // Everything agreed so far, which is what a requester can collect.
+            let set: BTreeMap<String, &str> = batch.spec.varied(idx).into_iter().map(|(var, token)| (format!("{}.{}", var.ns, var.name), token)).collect();
             let agreed: Vec<&ResultFact> = status.chain.iter().copied().chain(status.canonical).collect();
-            let archives: Vec<Value> = agreed
-                .iter()
-                .enumerate()
-                .map(|(seg, r)| json!({"seg": seg, "object": r.archive, "worker": hex::encode(r.worker)}))
-                .collect();
+            let archives: Vec<Value> = agreed.iter().enumerate().map(|(seg, r)| json!({"seg": seg, "object": r.archive, "worker": hex::encode(r.worker)})).collect();
             let mut view = json!({
                 "idx": idx, "state": status.state.as_str(), "attempts": status.attempts,
                 "detail": status.note, "set": set, "seg": status.seg,
@@ -1101,8 +867,7 @@ impl Ledger {
         let empty = Account::default();
         let totals = self.accounts.get(account).unwrap_or(&empty);
         let ratio = (totals.consumed_s > 0.0).then(|| totals.contributed_s / totals.consumed_s);
-        let mut devices: Vec<(&PubKey, &DeviceInfo)> =
-            self.devices.iter().filter(|(_, d)| d.account == *account).collect();
+        let mut devices: Vec<(&PubKey, &DeviceInfo)> = self.devices.iter().filter(|(_, d)| d.account == *account).collect();
         devices.sort_by_key(|(id, _)| **id);
         let devices: Vec<Value> = devices
             .into_iter()
@@ -1123,7 +888,6 @@ impl Ledger {
         })
     }
 
-    /// The public picture: queue totals, nodes, and who has given what.
     pub fn status_view(&self, now: u64) -> Value {
         let mut totals: BTreeMap<&'static str, u64> = TaskState::ALL.iter().map(|s| (s.as_str(), 0)).collect();
         for batch in self.batches.values() {
@@ -1170,11 +934,7 @@ impl Ledger {
         self.devices.get(who)
     }
 
-    // --------------------------------------------------------------- data
-
-    /// The pieces worth keeping: starting files of batches still running,
-    /// agreed results nobody has collected yet, results still waiting to be
-    /// confirmed, and the newest checkpoint of every unfinished model.
+    /// Starting files of running batches, uncollected and unconfirmed results, and the newest checkpoint of each unfinished model.
     pub fn wanted_pieces(&self, now: u64) -> HashMap<String, WantedPiece> {
         let keep_for = self.network.genesis.result_retention_days as u64 * 86400;
         let mut wanted = HashMap::new();
@@ -1202,7 +962,6 @@ impl Ledger {
                             }
                         }
                     }
-                    // Results of the segment in progress, not yet confirmed.
                     let from = status.chain.last().map_or("", |r| r.out.as_str());
                     let pending = batch.tasks[idx].segs.get(&status.seg).into_iter().flat_map(|s| &s.results);
                     for result in pending.filter(|r| r.from == from) {
@@ -1248,15 +1007,7 @@ pub mod tests {
         }
 
         pub fn hello(&self, device: &Keypair, account: &Keypair, role: &str, threads: u32) -> Body {
-            Body::Hello {
-                account: account.public_hex(),
-                cert: account.certify(&self.ledger.network.id, &device.public()),
-                role: role.into(),
-                name: format!("{role}-{}", &device.public_hex()[..4]),
-                threads,
-                mesa: "26.04.1".into(),
-                agent: "test".into(),
-            }
+            Body::Hello { account: account.public_hex(), cert: account.certify(&self.ledger.network.id, &device.public()), role: role.into(), name: format!("{role}-{}", &device.public_hex()[..4]), threads, mesa: "26.04.1".into(), agent: "test".into() }
         }
 
         /// Publish as `who`, introducing it first as a tool that is its own account.
@@ -1315,15 +1066,7 @@ pub mod tests {
             }
         }
 
-        pub fn result(
-            &mut self,
-            worker: &Keypair,
-            batch: &Id,
-            idx: u32,
-            run: u64,
-            outcome: &str,
-            out: u8,
-        ) -> Arc<Event> {
+        pub fn result(&mut self, worker: &Keypair, batch: &Id, idx: u32, run: u64, outcome: &str, out: u8) -> Arc<Event> {
             self.publish(worker, Self::result_body(batch, idx, 0, run, outcome, out, None))
         }
 
@@ -1373,9 +1116,7 @@ pub mod tests {
         assert!(matches!(w.ledger.accept(&wrong_prev, T0 + 5), Err(Reject::Invalid(m)) if m.contains("prev")));
         assert!(matches!(w.ledger.accept(&backwards, T0 + 5), Err(Reject::Invalid(m)) if m.contains("earlier")));
         assert!(matches!(w.ledger.accept(&future, T0 + 5), Err(Reject::Retry(m)) if m.contains("future")));
-        assert!(
-            matches!(w.ledger.accept(&other_net, T0 + 5), Err(Reject::Invalid(m)) if m.contains("different network"))
-        );
+        assert!(matches!(w.ledger.accept(&other_net, T0 + 5), Err(Reject::Invalid(m)) if m.contains("different network")));
         assert_eq!(w.ledger.len(), 2);
     }
 
@@ -1385,11 +1126,9 @@ pub mod tests {
         let (alice, mallory) = (key(10), key(11));
         let (laptop, desktop) = (key(30), key(31));
 
-        // Nothing is accepted from a device that has not introduced itself.
         let spec = test_spec(6);
         let first = w.ledger.publish(&laptop, &Body::Submit { spec: spec.clone() }, w.now);
         invalid(first, "say hello");
-        // Mallory cannot attach her device to Alice's account.
         let mut forged = w.hello(&laptop, &mallory, "tool", 1);
         if let Body::Hello { account, .. } = &mut forged {
             *account = alice.public_hex();
@@ -1403,7 +1142,6 @@ pub mod tests {
         let moved = w.hello(&laptop, &mallory, "tool", 1);
         invalid(w.try_publish(&laptop, moved), "another account");
 
-        // Alice's devices are interchangeable; nobody else's will do.
         let batch = w.publish(&laptop, Body::Submit { spec }).id;
         assert_eq!(w.ledger.batches[&batch].owner, alice.public());
         invalid(w.try_publish(&mallory, Body::Cancel { batch: hex::encode(batch) }), "only the requester");
@@ -1421,10 +1159,7 @@ pub mod tests {
         let batch = w.submit(&alice, 6, 1);
         let worker = w.worker(20, 2);
         assert_eq!(w.state(&batch, 0), "queued");
-        invalid(
-            w.try_publish(&worker, World::result_body(&batch, 0, 0, 7, "done", 1, None)),
-            "without a matching claim",
-        );
+        invalid(w.try_publish(&worker, World::result_body(&batch, 0, 0, 7, "done", 1, None)), "without a matching claim");
         w.claim(&worker, &batch, 0, 7);
         assert_eq!(w.state(&batch, 0), "running");
         assert!(w.ledger.holds(&batch, 0, 0, &worker.public(), 7, w.now));
@@ -1439,11 +1174,8 @@ pub mod tests {
         assert_eq!(view["set"]["controls.initial_mass"], "1.0d0");
         assert_eq!(view["verified"], false);
         assert_eq!(view["archives"][0]["object"]["pieces"][0], hex::encode([9; 32]));
-        assert_eq!(
-            w.counts(&batch),
-            json!({"queued": 5, "running": 0, "done": 1, "timed_out": 0, "failed": 0, "cancelled": 0})
-        );
-        // 100 s on 2 threads, credited to the worker and charged to alice.
+        assert_eq!(w.counts(&batch), json!({"queued": 5, "running": 0, "done": 1, "timed_out": 0, "failed": 0, "cancelled": 0}));
+        // 100 s x 2 threads = 200 core-seconds
         assert_eq!(w.ledger.account_view(&worker.public(), w.now)["contributed_core_hours"], 200.0 / 3600.0);
         assert_eq!(w.ledger.account_view(&alice.public(), w.now)["consumed_core_hours"], 200.0 / 3600.0);
         assert_eq!(w.ledger.account_view(&alice.public(), w.now)["ratio"], 0.0);
@@ -1461,17 +1193,8 @@ pub mod tests {
         invalid(w.try_publish(&worker, claim(0, 0, T0)), "out of range");
         invalid(w.try_publish(&worker, claim(0, 0, T0 + 100_000)), "out of range");
         invalid(w.try_publish(&worker, claim(0, 1, T0 + 60)), "out of range");
-        invalid(
-            w.try_publish(&worker, Body::Release { batch: hex::encode(batch), idx: 0, seg: 0, run: 1 }),
-            "without a matching claim",
-        );
-        assert!(matches!(
-            w.try_publish(
-                &worker,
-                Body::Claim { batch: hex::encode([7; 32]), idx: 0, seg: 0, run: 1, expires: T0 + 60 }
-            ),
-            Err(Reject::Retry(_))
-        ));
+        invalid(w.try_publish(&worker, Body::Release { batch: hex::encode(batch), idx: 0, seg: 0, run: 1 }), "without a matching claim");
+        assert!(matches!(w.try_publish(&worker, Body::Claim { batch: hex::encode([7; 32]), idx: 0, seg: 0, run: 1, expires: T0 + 60 }), Err(Reject::Retry(_))));
         w.claim(&worker, &batch, 0, 1);
         let tweak = |change: &dyn Fn(&mut Body)| {
             let mut body = World::result_body(&batch, 0, 0, 1, "done", 1, None);
@@ -1513,7 +1236,7 @@ pub mod tests {
         for case in cases {
             invalid(w.try_publish(&worker, tweak(case)), "malformed result");
         }
-        // This batch is not split into segments, so nothing may checkpoint.
+        // batch has no segments, so a checkpoint is invalid
         invalid(w.try_publish(&worker, World::result_body(&batch, 0, 0, 1, "checkpoint", 1, None)), "malformed result");
     }
 
@@ -1527,7 +1250,6 @@ pub mod tests {
         w.claim(&b, &batch, 3, 2);
         assert!(w.ledger.holds(&batch, 3, 0, &a.public(), 1, w.now));
         assert!(!w.ledger.holds(&batch, 3, 0, &b.public(), 2, w.now));
-        // When the holder gives the model back, the other claim takes over.
         w.publish(&a, Body::Release { batch: hex::encode(batch), idx: 3, seg: 0, run: 1 });
         assert!(w.ledger.holds(&batch, 3, 0, &b.public(), 2, w.now));
     }
@@ -1548,8 +1270,7 @@ pub mod tests {
         w.result(&workers[2], &batch, 1, 12, "failed", 0);
         w.publish(&workers[1], Body::Release { batch: hex::encode(batch), idx: 1, seg: 0, run: 11 });
 
-        // Replay into a second node author by author, in reverse author
-        // order, retrying whatever is not acceptable yet.
+        // reverse author order forces dependency retries
         let mut other = Ledger::in_memory(w.ledger.network.clone());
         let mut pending = w.ledger.missing_for(&HashMap::new(), usize::MAX, usize::MAX);
         pending.sort_by(|x, y| y.a.cmp(&x.a));
@@ -1567,12 +1288,7 @@ pub mod tests {
         assert_eq!(other.len(), w.ledger.len());
         let views = |ledger: &Ledger| {
             let batch = &ledger.batches[&batch];
-            (
-                ledger.batch_view(batch, w.now),
-                ledger.task_views(batch, None, 0, 10, w.now),
-                ledger.status_view(w.now),
-                ledger.wanted_pieces(w.now),
-            )
+            (ledger.batch_view(batch, w.now), ledger.task_views(batch, None, 0, 10, w.now), ledger.status_view(w.now), ledger.wanted_pieces(w.now))
         };
         assert_eq!(views(&other), views(&w.ledger));
         assert_eq!(other.heads(), w.ledger.heads());
@@ -1584,7 +1300,7 @@ pub mod tests {
         let batch = w.submit(&key(10), 6, 1);
         let workers = [w.worker(20, 1), w.worker(21, 1), w.worker(22, 1)];
         w.claim(&workers[0], &batch, 0, 1);
-        // Renewing keeps the model.
+        // renewal at +500 s extends the 600 s lease
         w.now += 500;
         w.claim(&workers[0], &batch, 0, 1);
         w.now += 500;
@@ -1599,7 +1315,7 @@ pub mod tests {
         let view = w.view(&batch, 0);
         assert!(view["detail"].as_str().unwrap().contains("abandoned"));
         assert_eq!(view["attempts"], 3);
-        // A result that turns up late still counts.
+        // a late result still counts
         w.result(&workers[2], &batch, 0, 1, "done", 5);
         assert_eq!(w.state(&batch, 0), "done");
     }
@@ -1611,7 +1327,6 @@ pub mod tests {
         let workers = [w.worker(20, 1), w.worker(21, 1), w.worker(22, 1)];
         let me = |i: usize| workers[i].public();
 
-        // Two workers may hold the model at once; a third may not.
         for (i, worker) in workers.iter().enumerate() {
             w.claim(worker, &batch, 0, i as u64);
             w.now += 1;
@@ -1622,9 +1337,7 @@ pub mod tests {
 
         w.result(&workers[0], &batch, 0, 0, "done", 1);
         assert_eq!(w.state(&batch, 0), "running");
-        // The first worker cannot confirm its own result...
         assert!(!(0..40).any(|_| w.ledger.pick(&me(0), w.now, None) == Some((batch, 0, 0))));
-        // ...and neither can another node of the same account.
         let sibling = key(40);
         let hello = w.hello(&sibling, &workers[0], "node", 1);
         w.publish(&sibling, hello);
@@ -1632,10 +1345,8 @@ pub mod tests {
         w.claim(&sibling, &batch, 0, 9);
         w.result(&sibling, &batch, 0, 9, "done", 1);
         assert_eq!(w.view(&batch, 0)["agreeing_results"], 1);
-        // A different answer does not settle it either...
         w.result(&workers[1], &batch, 0, 1, "done", 2);
         assert_eq!(w.state(&batch, 0), "queued");
-        // ...so a third account breaks the tie.
         w.claim(&workers[2], &batch, 0, 3);
         w.result(&workers[2], &batch, 0, 3, "done", 2);
         assert_eq!(w.state(&batch, 0), "done");
@@ -1654,12 +1365,11 @@ pub mod tests {
         let (a, b, c) = (w.worker(20, 1), w.worker(21, 1), w.worker(22, 1));
         let hex_batch = hex::encode(batch);
 
-        // Segment 0: both workers reach the same checkpoint.
         for (worker, run) in [(&a, 1), (&b, 2)] {
             assert_eq!(w.ledger.pick(&worker.public(), w.now, None).map(|p| p.2), Some(0));
             w.claim(worker, &batch, 0, run);
         }
-        // A claim on the next segment is recorded but holds nothing yet.
+        // recorded but holds nothing until segment 1 opens
         w.claim_seg(&c, &batch, 0, 1, 3);
         assert!(!w.ledger.holds(&batch, 0, 1, &c.public(), 3, w.now));
         w.publish(&a, World::result_body(&batch, 0, 0, 1, "checkpoint", 5, None));
@@ -1667,16 +1377,11 @@ pub mod tests {
         w.now += 1;
         w.publish(&b, World::result_body(&batch, 0, 0, 2, "checkpoint", 5, None));
 
-        // Now segment 1 is open, starting from the agreed checkpoint.
         let view = w.view(&batch, 0);
-        assert_eq!(
-            (view["state"].as_str(), view["seg"].as_u64(), view["model"].as_u64()),
-            (Some("running"), Some(1), Some(100))
-        );
+        assert_eq!((view["state"].as_str(), view["seg"].as_u64(), view["model"].as_u64()), (Some("running"), Some(1), Some(100)));
         assert!(w.ledger.holds(&batch, 0, 1, &c.public(), 3, w.now));
         let start = w.ledger.segment_start(&batch, 0, w.now).unwrap();
         assert_eq!(start.seg, 1);
-        // Both agreeing workers' checkpoints are on offer, the earlier first.
         assert_eq!(start.from.len(), 2);
         let first = &start.from[0];
         assert_eq!((first.out.clone(), first.model, &first.object), (hex::encode([5; 32]), 100, &object(105)));
@@ -1685,10 +1390,8 @@ pub mod tests {
         assert!(wanted.contains_key(&object(105).pieces[0]), "the newest checkpoint is kept");
         assert!(wanted.contains_key(&object(5).pieces[0]), "and so is the first segment's output");
 
-        // A result that started somewhere else does not count.
         w.publish(&c, World::result_body(&batch, 0, 1, 3, "done", 7, Some(99)));
         assert_eq!(w.view(&batch, 0)["agreeing_results"], 0);
-        // Segment 1 ends the model once two accounts agree on it.
         w.claim_seg(&a, &batch, 0, 1, 4);
         w.claim_seg(&b, &batch, 0, 1, 5);
         w.publish(&a, World::result_body(&batch, 0, 1, 4, "done", 8, Some(5)));
@@ -1699,7 +1402,6 @@ pub mod tests {
         assert_eq!(view["archives"].as_array().unwrap().len(), 2);
         assert_eq!((view["wall_s"].as_u64(), view["model"].as_u64()), (Some(200), Some(200)));
 
-        // Finished: the checkpoint can go, both segments' outputs stay.
         let wanted = w.ledger.wanted_pieces(w.now);
         assert!(!wanted.contains_key(&object(105).pieces[0]));
         assert!(wanted.contains_key(&object(5).pieces[0]) && wanted.contains_key(&object(8).pieces[0]));
@@ -1729,7 +1431,6 @@ pub mod tests {
             w.result(&worker, &batch, idx, run, "done", 1);
         }
         assert_eq!(w.ledger.pick(&worker.public(), w.now, None).unwrap().0, big);
-        // Long ago is forgiven: after many half-lives nothing is left of it.
         assert!(w.ledger.net_usage(&alice.public(), w.now) > 1000.0);
         assert!(w.ledger.net_usage(&alice.public(), w.now + 30 * 86400) < 1e-3);
     }
@@ -1755,7 +1456,6 @@ pub mod tests {
     fn contributing_compute_moves_a_requester_up_the_queue() {
         let mut w = World::new();
         let (alice, bob, carol) = (key(10), key(11), key(12));
-        // Bob's node works on Carol's batch, crediting Bob's account.
         let bobs_node = key(30);
         let hello = w.hello(&bobs_node, &bob, "node", 4);
         w.publish(&bobs_node, hello);
@@ -1765,7 +1465,6 @@ pub mod tests {
         w.result(&bobs_node, &carols, 0, 1, "done", 1);
         assert_eq!(w.ledger.account_view(&bob.public(), w.now)["runs_done"], 1);
 
-        // Alice submitted first, but Bob has given more than he has taken.
         let alices = w.submit(&alice, 4, 1);
         w.now += 1;
         let bobs_laptop = key(31);
@@ -1879,7 +1578,6 @@ pub mod tests {
         let events = w.ledger.len();
         drop(w);
 
-        // A crash in the middle of a write leaves half a line behind.
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(b"{\"a\":\"12").unwrap();
         drop(file);

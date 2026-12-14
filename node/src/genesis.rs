@@ -1,10 +1,4 @@
 //! The genesis document: the rules every node of one network agrees on.
-//!
-//! A network is identified by the SHA-256 of this file's exact bytes, and
-//! every event names the network it belongs to, so changing a rule makes a
-//! different network rather than a disagreement inside one. The document
-//! names no keys and no people: whoever writes it has no special standing
-//! once the network runs.
 
 use crate::crypto::sha256;
 use anyhow::{bail, Context, Result};
@@ -52,20 +46,20 @@ fn d_max_start() -> u64 {
 pub struct Genesis {
     pub name: String,
     pub created: u64,
-    /// Random text that makes this network's id unlike any other's.
+    /// Makes this network's id unique.
     #[serde(default)]
     pub nonce: String,
-    /// The one MESA release this network runs.
+    /// The MESA release this network runs.
     pub mesa_version: String,
     /// Smallest and largest batch a requester may submit.
     #[serde(default = "d_min_grid")]
     pub min_grid_size: u32,
     #[serde(default = "d_max_grid")]
     pub max_grid_size: u32,
-    /// Largest wall-time limit, per model or per segment, a batch may ask for.
+    /// Largest wall-time limit, per model or segment, a batch may ask for.
     #[serde(default = "d_max_wall")]
     pub max_wall_s: u32,
-    /// How long a claim holds a model without being renewed.
+    /// How long a claim holds a model unrenewed.
     #[serde(default = "d_lease")]
     pub lease_s: u32,
     /// Abandoned attempts after which a model is given up.
@@ -81,7 +75,7 @@ pub struct Genesis {
     /// Largest archive one segment of one model may produce.
     #[serde(default = "d_max_result")]
     pub max_result_bytes: u64,
-    /// How many nodes, besides the one that computed it, keep each piece of data.
+    /// Extra nodes, besides the computing one, that keep each piece of data.
     #[serde(default = "d_copies")]
     pub storage_copies: u32,
     /// Most checkpointed segments one model may be split into.
@@ -99,7 +93,7 @@ pub struct Genesis {
 pub struct Network {
     pub genesis: Genesis,
     pub raw: String,
-    /// Full id (64 hex characters) and the prefix carried by every event.
+    /// Full 64-hex id; `short` is the prefix carried by every event.
     pub id: String,
     pub short: String,
 }
@@ -134,12 +128,7 @@ pub fn normalize_version(version: &str) -> String {
     let text = text.strip_prefix(['r', 'R']).unwrap_or(text);
     let parts: Vec<&str> = text.split('.').collect();
     if !parts.is_empty() && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
-        parts
-            .iter()
-            .map(|p| p.trim_start_matches('0'))
-            .map(|p| if p.is_empty() { "0" } else { p })
-            .collect::<Vec<_>>()
-            .join(".")
+        parts.iter().map(|p| p.trim_start_matches('0')).map(|p| if p.is_empty() { "0" } else { p }).collect::<Vec<_>>().join(".")
     } else {
         text.to_string()
     }

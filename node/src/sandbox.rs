@@ -1,17 +1,4 @@
-//! The launcher that confines MESA before it starts.
-//!
-//! The node runs `starsathome-node sandbox-exec ... -- star`. This small,
-//! single-threaded process lowers its priority, limits file sizes, restricts
-//! itself and then becomes `star`, so MESA inherits the restrictions and
-//! cannot undo them:
-//!
-//! * Landlock: read-only access to MESA and system libraries, read-write
-//!   only to the run directory and the cache directory. The node's key and
-//!   the rest of the volunteer's files are out of reach.
-//! * seccomp: no network sockets, no tracing other processes, no mounting.
-//!
-//! Inlists are already limited to safe tokens; this is the second line of
-//! defence in case a control does something unexpected.
+//! Launcher that confines MESA with Landlock and seccomp, then execs it.
 
 use anyhow::{bail, Context, Result};
 use landlock::{path_beneath_rules, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus, ABI};
@@ -42,12 +29,7 @@ pub struct SandboxArgs {
 fn restrict_filesystem(ro: &[PathBuf], rw: &[PathBuf]) -> Result<bool> {
     let abi = ABI::V2;
     let existing = |paths: &[PathBuf]| paths.iter().filter(|p| p.exists()).cloned().collect::<Vec<_>>();
-    let status = Ruleset::default()
-        .handle_access(AccessFs::from_all(abi))?
-        .create()?
-        .add_rules(path_beneath_rules(existing(ro), AccessFs::from_read(abi)))?
-        .add_rules(path_beneath_rules(existing(rw), AccessFs::from_all(abi)))?
-        .restrict_self()?;
+    let status = Ruleset::default().handle_access(AccessFs::from_all(abi))?.create()?.add_rules(path_beneath_rules(existing(ro), AccessFs::from_read(abi)))?.add_rules(path_beneath_rules(existing(rw), AccessFs::from_all(abi)))?.restrict_self()?;
     Ok(status.ruleset != RulesetStatus::NotEnforced)
 }
 

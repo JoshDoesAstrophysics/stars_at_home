@@ -1,10 +1,4 @@
-"""Read MESA inlists.
-
-Requesters describe a batch with the inlist they already have. This module
-reads it the way MESA does, following `read_extra_*_inlist` chains, and
-returns one flat set of `name = value` assignments per namelist. Values stay
-as Fortran text, so `1d-3` is submitted exactly as written.
-"""
+"""Reads MESA inlists the way MESA does: extra-inlist chains followed, values kept as Fortran text."""
 
 from __future__ import annotations
 
@@ -57,9 +51,7 @@ def to_token(value: str, where: str) -> str:
             raise InlistError(f"{where}: strings containing quotes are not supported")
         return f"'{inner}'"
     if "," in value or "*" in value:
-        raise InlistError(
-            f"{where}: write one value per line (lists like 'a = 1, 2' and repeats like "
-            "'3*0' are not supported)")
+        raise InlistError(f"{where}: write one value per line (lists like 'a = 1, 2' and repeats like '3*0' are not supported)")
     raise InlistError(f"{where}: cannot understand the value {value!r}")
 
 
@@ -120,13 +112,11 @@ def _resolve(path: Path, namelist: str, depth: int, seen: tuple[Path, ...]) -> d
             flags[int(extra.group(5) or 1)] = token == ".true."
         else:
             names[int(extra.group(5) or 1)] = token.strip("'")
-    # MESA reads the extra inlists after the file that names them, in order,
-    # so their values replace the ones set here.
+    # extras are read after the file that names them, so they override it
     for index in sorted(flags):
         if flags[index]:
             if not names.get(index):
-                raise InlistError(
-                    f"{path}: read_extra_{namelist}_inlist({index}) is set without a file name")
+                raise InlistError(f"{path}: read_extra_{namelist}_inlist({index}) is set without a file name")
             result.update(_resolve(path.parent / names[index], namelist, depth + 1, (*seen, path)))
     return result
 

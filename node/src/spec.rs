@@ -1,9 +1,4 @@
-//! A batch: one base inlist plus axes of values, expanded into models.
-//!
-//! The batch travels as a single event. Model `i` is never stored; it is
-//! derived from the axes by treating `i` as a mixed-radix number, the last
-//! axis varying fastest. An axis may set several controls at once (for
-//! example `initial_z` and `Zbase`), which then vary together.
+//! A batch: a base inlist plus axes of values, expanded into models by treating the model index as a mixed-radix number (last axis fastest).
 
 use crate::catalog::{Catalog, MANAGED, NAMELISTS};
 use crate::genesis::{normalize_version, Genesis};
@@ -21,7 +16,7 @@ pub struct AxisVar {
     pub values: Vec<String>,
 }
 
-/// A file every model of the batch starts from, uploaded by the requester.
+/// A requester-uploaded file every model starts from.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct StartFile {
@@ -30,10 +25,9 @@ pub struct StartFile {
     pub object: ObjectRef,
 }
 
-/// What MESA is started from in one run.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum StartFrom {
-    /// Whatever the inlist says: a pre-main-sequence model, a ZAMS model...
+    /// Whatever the inlist builds (pre-main-sequence, ZAMS...).
     Inlist,
     /// The saved model in `START_MODEL`.
     Model,
@@ -41,7 +35,6 @@ pub enum StartFrom {
     Photo,
 }
 
-/// How the worker runs one segment of one model.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct RunPlan {
     pub start: StartFrom,
@@ -66,8 +59,7 @@ pub struct BatchSpec {
     pub max_wall_s: u32,
     #[serde(default = "one")]
     pub replication: u32,
-    /// Hand each model on to another worker every this many steps; 0 runs
-    /// every model in one go.
+    /// Hand each model on to another worker every this many steps; 0 runs every model in one go.
     #[serde(default)]
     pub checkpoint_every: u32,
     #[serde(default)]
@@ -93,7 +85,7 @@ impl BatchSpec {
         self.axis_lengths().iter().fold(1u64, |n, len| n.saturating_mul(*len))
     }
 
-    /// Check everything a node needs to know before accepting the batch.
+    /// Checks the batch before a node accepts it; returns the number of models.
     pub fn validate(&self, catalog: &Catalog, genesis: &Genesis) -> Result<u32, String> {
         if self.name.trim().is_empty() || self.name.len() > 100 || self.name.chars().any(char::is_control) {
             return Err("a batch needs a name of at most 100 printable characters".into());
@@ -137,15 +129,7 @@ impl BatchSpec {
             }
             for var in axis {
                 if var.values.len() != first.values.len() {
-                    return Err(format!(
-                        "axis {i}: {}.{} has {} values but {}.{} has {}; controls on one axis vary together",
-                        var.ns,
-                        var.name,
-                        var.values.len(),
-                        first.ns,
-                        first.name,
-                        first.values.len()
-                    ));
+                    return Err(format!("axis {i}: {}.{} has {} values but {}.{} has {}; controls on one axis vary together", var.ns, var.name, var.values.len(), first.ns, first.name, first.values.len()));
                 }
                 if !seen.insert((var.ns.as_str(), var.name.as_str())) {
                     return Err(format!("{}.{} appears on more than one axis", var.ns, var.name));
@@ -154,28 +138,21 @@ impl BatchSpec {
                     catalog.check(&var.ns, &var.name, token)?;
                 }
             }
-            let rows: BTreeSet<Vec<&str>> =
-                (0..first.values.len()).map(|row| axis.iter().map(|v| v.values[row].as_str()).collect()).collect();
+            let rows: BTreeSet<Vec<&str>> = (0..first.values.len()).map(|row| axis.iter().map(|v| v.values[row].as_str()).collect()).collect();
             if rows.len() != first.values.len() {
                 return Err(format!("axis {i} repeats a value, which would run the same model twice"));
             }
         }
         if self.checkpoint_every > 0 {
-            let fixed =
-                self.base.iter().flat_map(|(ns, table)| table.iter().map(move |(name, token)| (ns, name, token)));
-            let varied =
-                self.axes.iter().flatten().flat_map(|v| v.values.iter().map(move |token| (&v.ns, &v.name, token)));
+            let fixed = self.base.iter().flat_map(|(ns, table)| table.iter().map(move |(name, token)| (ns, name, token)));
+            let varied = self.axes.iter().flatten().flat_map(|v| v.values.iter().map(move |token| (&v.ns, &v.name, token)));
             for (ns, name, token) in fixed.chain(varied) {
                 segment_conflict(catalog, ns, name, token)?;
             }
         }
         let n = self.n_tasks();
         if n < genesis.min_grid_size as u64 {
-            return Err(format!(
-                "this batch has {n} models; the minimum is {}. Stars@Home is for grids too large for \
-                 your own machine; please run small sets of models locally",
-                genesis.min_grid_size
-            ));
+            return Err(format!("this batch has {n} models; the minimum is {}. Stars@Home is for grids too large for your own machine; please run small sets of models locally", genesis.min_grid_size));
         }
         if n > genesis.max_grid_size as u64 {
             return Err(format!("this batch has {n} models; the maximum is {}", genesis.max_grid_size));
@@ -216,8 +193,7 @@ impl BatchSpec {
         (limit > 0).then_some(limit as u64)
     }
 
-    /// How to run segment `seg` of model `idx`, which begins at model number
-    /// `begins_at` (0 for a model that starts from the inlist or a saved model).
+    /// How to run segment `seg` of model `idx`, which begins at model number `begins_at` (0 when starting from the inlist or a saved model).
     pub fn plan(&self, idx: u32, seg: u32, begins_at: u64) -> RunPlan {
         let start = match self.start.as_ref().map(|s| s.kind.as_str()) {
             _ if seg > 0 => StartFrom::Photo,
@@ -233,27 +209,20 @@ impl BatchSpec {
         RunPlan { start, checkpoint, stop_at }
     }
 
-    /// The plan for the first segment, as far as it can be known without
-    /// the starting file.
+    /// The plan for the first segment, as far as it is known without the starting file.
     pub fn first_plan(&self, idx: u32) -> RunPlan {
         self.plan(idx, 0, 0)
     }
 
-    /// Did a run that ended with `code` at model `reached` merely come to
-    /// the end of its segment, rather than to the end of the model?
+    /// True if a run that ended with `code` at model `reached` only finished its segment, not the model.
     pub fn is_segment_end(&self, idx: u32, code: &str, reached: u64) -> bool {
-        self.checkpoint_every > 0
-            && code == "max_model_number"
-            && self.own_model_limit(idx).is_none_or(|limit| reached < limit)
+        self.checkpoint_every > 0 && code == "max_model_number" && self.own_model_limit(idx).is_none_or(|limit| reached < limit)
     }
 
-    /// The complete inlist for one run of model `idx`: the requester's
-    /// controls, then the ones the worker always sets, which win.
+    /// The complete inlist for one run of model `idx`: the requester's controls, then the worker's, which win.
     pub fn render_inlist(&self, idx: u32, plan: &RunPlan) -> String {
         let all = self.assignments(idx);
-        let mut managed: Vec<(&str, &str, String)> =
-            MANAGED.iter().map(|(ns, name, token)| (*ns, *name, token.to_string())).collect();
-        // A control set here replaces the worker's usual value for it.
+        let mut managed: Vec<(&str, &str, String)> = MANAGED.iter().map(|(ns, name, token)| (*ns, *name, token.to_string())).collect();
         let mut set = |ns: &'static str, name: &'static str, token: &str| {
             managed.retain(|(have_ns, have_name, _)| (*have_ns, *have_name) != (ns, name));
             managed.push((ns, name, token.to_string()));
@@ -264,7 +233,7 @@ impl BatchSpec {
             for other in ["create_pre_main_sequence_model", "create_initial_model", "create_merger_model"] {
                 set("star_job", other, ".false.");
             }
-            // Segments are counted from model 0 whatever the file says.
+            // segments count from model 0 whatever the file says
             set("star_job", "set_initial_model_number", ".true.");
             set("star_job", "initial_model_number", "0");
         }
@@ -298,13 +267,7 @@ impl BatchSpec {
     }
 }
 
-/// Controls that cannot be combined with handing models on between workers.
-///
-/// A model that is handed on is restarted from a photo, and on a restart
-/// MESA carries out every one-off `star_job` action again, except those
-/// named `..._initial_...`. A requester must therefore use the `initial`
-/// form (`relax_initial_mass`, not `relax_mass`), which MESA provides for
-/// exactly this reason. Two controls would also hide the end of a segment.
+/// Refuses controls that misbehave when a model is restarted from a photo.
 fn segment_conflict(catalog: &Catalog, ns: &str, name: &str, token: &str) -> Result<(), String> {
     let base = crate::catalog::base_name(name).unwrap_or(name);
     if ns != "star_job" {
@@ -321,10 +284,7 @@ fn segment_conflict(catalog: &Catalog, ns: &str, name: &str, token: &str) -> Res
     };
     let twin = format!("{verb}_initial_{rest}");
     if catalog.entry("star_job", &twin).is_some() {
-        return Err(format!(
-            "star_job.{base} would be carried out again every time a model is handed on; \
-             with checkpoint_every use star_job.{twin}, which MESA applies once"
-        ));
+        return Err(format!("star_job.{base} would be carried out again every time a model is handed on; with checkpoint_every use star_job.{twin}, which MESA applies once"));
     }
     Ok(())
 }
@@ -332,20 +292,7 @@ fn segment_conflict(catalog: &Catalog, ns: &str, name: &str, token: &str) -> Res
 #[cfg(test)]
 pub fn test_spec(n: usize) -> BatchSpec {
     let masses = (0..n).map(|i| format!("{}.{}d0", 1 + i / 10, i % 10)).collect();
-    BatchSpec {
-        name: "grid".into(),
-        description: String::new(),
-        mesa: "26.04.1".into(),
-        max_wall_s: 7200,
-        replication: 1,
-        checkpoint_every: 0,
-        start: None,
-        base: BTreeMap::from([(
-            "star_job".to_string(),
-            BTreeMap::from([("create_pre_main_sequence_model".to_string(), ".true.".to_string())]),
-        )]),
-        axes: vec![vec![AxisVar { ns: "controls".into(), name: "initial_mass".into(), values: masses }]],
-    }
+    BatchSpec { name: "grid".into(), description: String::new(), mesa: "26.04.1".into(), max_wall_s: 7200, replication: 1, checkpoint_every: 0, start: None, base: BTreeMap::from([("star_job".to_string(), BTreeMap::from([("create_pre_main_sequence_model".to_string(), ".true.".to_string())]))]), axes: vec![vec![AxisVar { ns: "controls".into(), name: "initial_mass".into(), values: masses }]] }
 }
 
 #[cfg(test)]
@@ -406,13 +353,11 @@ mod tests {
         let text = spec.render_inlist(0, &spec.plan(0, 3, 300));
         assert!(text.contains("   max_model_number = 400\n") && text.contains("   photo_interval = 0\n"));
         let job = text.split("&eos").next().unwrap();
-        let last =
-            |name: &str| job.lines().rev().find(|l| l.trim_start().starts_with(name)).unwrap().trim().to_string();
+        let last = |name: &str| job.lines().rev().find(|l| l.trim_start().starts_with(name)).unwrap().trim().to_string();
         assert_eq!(last("save_photo_when_terminate"), "save_photo_when_terminate = .true.");
         assert_eq!(job.matches("save_photo_when_terminate").count(), 1);
         assert_eq!(last("save_photo_filename"), "save_photo_filename = 'segment.photo'");
 
-        // The requester's own limit ends the model, in whichever segment it falls.
         spec.base.entry("controls".into()).or_default().insert("max_model_number".into(), "250".into());
         assert_eq!(spec.plan(0, 2, 200).stop_at, Some(250));
         assert!(spec.is_segment_end(0, "max_model_number", 200));
@@ -486,12 +431,7 @@ mod tests {
             (Box::new(|s| s.axes[0][0].name = "initial_mas".into()), "no such control"),
             (Box::new(|s| s.axes.push(vec![])), "sets no controls"),
             (Box::new(|s| s.axes.push(vec![var("controls", "initial_mass", &["1", "2"])])), "more than one axis"),
-            (
-                Box::new(|s| {
-                    s.axes.push(vec![var("controls", "initial_z", &["0.01", "0.02"]), var("kap", "zbase", &["0.01"])])
-                }),
-                "vary together",
-            ),
+            (Box::new(|s| s.axes.push(vec![var("controls", "initial_z", &["0.01", "0.02"]), var("kap", "zbase", &["0.01"])])), "vary together"),
             (
                 Box::new(|s| {
                     s.base.insert("pgstar".into(), BTreeMap::new());

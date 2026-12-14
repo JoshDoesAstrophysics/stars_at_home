@@ -1,10 +1,4 @@
-//! The work loop: claim a model (or the next segment of one), run MESA,
-//! publish the result, repeat.
-//!
-//! There is nobody to ask for work. Each worker reads the shared ledger,
-//! applies the same fair-share rule as everyone else, and publishes a claim.
-//! If another node claimed the same model at the same moment, the earlier
-//! claim holds and the other worker lets go.
+//! Work loop: claim a model segment, run MESA, publish the result, repeat.
 
 use crate::crypto::Id;
 use crate::event::Body;
@@ -50,8 +44,7 @@ fn duration(seconds: f64) -> String {
     }
 }
 
-/// Choose a segment and claim it in one step, so two slots of this node
-/// cannot choose the same one.
+/// Picks and claims a segment under one ledger lock, so two slots of this node cannot pick the same one.
 fn claim_next(node: &Node, time_left: Option<u64>) -> Result<Option<Claimed>> {
     let mut ledger = node.ledger.lock().unwrap();
     let Some((batch, idx, seg)) = ledger.pick(&node.id, now(), time_left) else {
@@ -73,15 +66,13 @@ fn release(node: &Node, claim: &Claimed) {
     }
 }
 
-/// What a run starts from, fetched and laid out in its directory.
 struct Prepared {
     plan: RunPlan,
-    /// Output digest of the checkpoint the run continues, if any.
+    /// Output digest of the checkpoint the run continues from, if any.
     from: String,
 }
 
-/// Fetch the checkpoint or starting file a segment needs and put it where
-/// MESA will find it.
+/// Fetches the checkpoint or starting file a segment needs and puts it where MESA will find it.
 async fn prepare(node: &Arc<Node>, spec: &BatchSpec, claim: &Claimed, run_dir: &Path) -> Result<Prepared> {
     let start = node.ledger.lock().unwrap().segment_start(&claim.batch, claim.idx, now());
     let Some(start) = start.filter(|s| s.seg == claim.seg) else {
@@ -94,9 +85,7 @@ async fn prepare(node: &Arc<Node>, spec: &BatchSpec, claim: &Claimed, run_dir: &
         tokio::task::spawn_blocking(move || node.store.assemble(&object, &dest))
     };
     if claim.seg > 0 {
-        // Every worker that agreed on the last segment left a checkpoint.
-        // They stand for the same model; taking one at random means a
-        // doctored checkpoint does not reach every worker of this segment.
+        // random pick so one doctored checkpoint does not reach every worker of this segment
         if start.from.is_empty() {
             bail!("the last segment left no checkpoint");
         }
@@ -121,19 +110,13 @@ async fn prepare(node: &Arc<Node>, spec: &BatchSpec, claim: &Claimed, run_dir: &
 }
 
 /// Run one claimed segment. `Ok(true)` if a result was published.
-async fn run_claimed(
-    node: &Arc<Node>,
-    cfg: &RunnerConfig,
-    opts: &WorkOptions,
-    slot: usize,
-    claim: &Claimed,
-) -> Result<bool> {
+async fn run_claimed(node: &Arc<Node>, cfg: &RunnerConfig, opts: &WorkOptions, slot: usize, claim: &Claimed) -> Result<bool> {
     let batch_hex = hex::encode(claim.batch);
     let part = if claim.seg > 0 { format!(" segment {}", claim.seg) } else { String::new() };
     let label = format!("batch {} model {}{part}", &batch_hex[..10], claim.idx);
     let holds = || node.ledger.lock().unwrap().holds(&claim.batch, claim.idx, claim.seg, &node.id, claim.run, now());
 
-    // Give a competing claim time to arrive before spending any CPU.
+    // let a competing claim arrive before spending CPU
     tokio::time::sleep(node.opts.settle).await;
     if node.stopping() {
         release(node, claim);
@@ -149,17 +132,13 @@ async fn run_claimed(
         let genesis = &ledger.network.genesis;
         (ledger.batches[&claim.batch].spec.clone(), genesis.lease_s as u64, genesis.mesa_version.clone())
     };
-    let set: std::collections::BTreeMap<String, String> = spec
-        .varied(claim.idx)
-        .into_iter()
-        .map(|(var, token)| (format!("{}.{}", var.ns, var.name), token.to_string()))
-        .collect();
+    let set: std::collections::BTreeMap<String, String> = spec.varied(claim.idx).into_iter().map(|(var, token)| (format!("{}.{}", var.ns, var.name), token.to_string())).collect();
     let max_wall = spec.max_wall_s as u64;
     let run_dir = cfg.runs_dir.join(format!("slot-{slot}"));
     let prepared = match prepare(node, &spec, claim, &run_dir).await {
         Ok(prepared) => prepared,
         Err(error) => {
-            // Usually the data has not reached a node we can see yet.
+            // data has usually not reached a node we can see yet
             log(format!("{label}: cannot start ({error}); handing it back"));
             release(node, claim);
             let _ = std::fs::remove_dir_all(&run_dir);
@@ -184,8 +163,7 @@ async fn run_claimed(
         if renewed.elapsed() > Duration::from_secs(lease / 3) {
             renewed = Instant::now();
             let expires = now() + lease;
-            let body =
-                Body::Claim { batch: batch_hex.clone(), idx: claim.idx, seg: claim.seg, run: claim.run, expires };
+            let body = Body::Claim { batch: batch_hex.clone(), idx: claim.idx, seg: claim.seg, run: claim.run, expires };
             if let Err(error) = node.publish(body) {
                 log(format!("{label}: could not renew the claim: {error:#}"));
             }
@@ -206,9 +184,7 @@ async fn run_claimed(
             let _ = std::fs::remove_dir_all(&run_dir);
             return Ok(false);
         }
-        RunEnd::Done { code } if spec.is_segment_end(claim.idx, code, reached) => {
-            ("checkpoint", code.clone(), String::new())
-        }
+        RunEnd::Done { code } if spec.is_segment_end(claim.idx, code, reached) => ("checkpoint", code.clone(), String::new()),
         RunEnd::Done { code } => ("done", code.clone(), String::new()),
         RunEnd::TimedOut => ("timed_out", String::new(), String::new()),
         RunEnd::Failed { detail } => ("failed", String::new(), detail.clone()),
@@ -233,23 +209,8 @@ async fn run_claimed(
     let packed = tokio::task::spawn_blocking(move || runner::package(&dir, &meta, &store.store)).await??;
     let _ = std::fs::remove_dir_all(&run_dir);
     let made: Vec<ObjectRef> = std::iter::once(packed.archive.clone()).chain(checkpoint.clone()).collect();
-    let published = node.publish(Body::TaskResult {
-        batch: batch_hex,
-        idx: claim.idx,
-        seg: claim.seg,
-        run: claim.run,
-        outcome: outcome.into(),
-        code: code.clone(),
-        model: reached.min(i32::MAX as u64),
-        out: packed.out,
-        from: prepared.from,
-        archive: packed.archive,
-        checkpoint,
-        wall_s: wall_s.min(max_wall as u32 + 3600),
-        threads: cfg.threads,
-        detail: detail.clone(),
-    });
-    // From here on the ledger decides how long the data is kept.
+    let published = node.publish(Body::TaskResult { batch: batch_hex, idx: claim.idx, seg: claim.seg, run: claim.run, outcome: outcome.into(), code: code.clone(), model: reached.min(i32::MAX as u64), out: packed.out, from: prepared.from, archive: packed.archive, checkpoint, wall_s: wall_s.min(max_wall as u32 + 3600), threads: cfg.threads, detail: detail.clone() });
+    // from here the ledger decides how long the data is kept
     for object in &made {
         node.store.release(object);
     }
@@ -262,22 +223,14 @@ async fn run_claimed(
     };
     log(format!("{label}: {outcome} ({summary}) after {}", duration(finished.wall_s)));
     if outcome == "failed" {
-        // MESA gave up without saying why. If the reference model still
-        // runs, the fault is the model's; if not, this machine is broken
-        // and must stop taking work.
+        // a failing reference model too means this machine is broken: stop taking work
         runner::selftest(cfg).await?;
     }
     Ok(true)
 }
 
-/// One worker slot. Returns when asked to stop or when its limits are reached.
-pub async fn slot(
-    node: Arc<Node>,
-    cfg: Arc<RunnerConfig>,
-    opts: Arc<WorkOptions>,
-    state: Arc<WorkState>,
-    slot: usize,
-) -> Result<()> {
+/// One worker slot; returns on stop or when a limit is reached.
+pub async fn slot(node: Arc<Node>, cfg: Arc<RunnerConfig>, opts: Arc<WorkOptions>, state: Arc<WorkState>, slot: usize) -> Result<()> {
     let mut idle_since = Instant::now();
     let mut waiting_for_room = false;
     loop {
@@ -292,9 +245,7 @@ pub async fn slot(
         if opts.max_tasks.is_some_and(|max| state.taken.load(Ordering::SeqCst) >= max) {
             return Ok(());
         }
-        // Results stay here until other nodes have copies; with no room
-        // for another, wait for them rather than compute something that
-        // cannot be kept.
+        // don't compute what cannot be kept: results stay here until other nodes copy them
         if !node.store.has_room() {
             if !waiting_for_room {
                 log(format!("slot {slot}: storage is full; waiting for other nodes to take over stored results"));
@@ -309,10 +260,7 @@ pub async fn slot(
                 log(format!("slot {slot}: no work for {}; stopping", duration(idle_since.elapsed().as_secs_f64())));
                 return Ok(());
             }
-            let nap = opts
-                .exit_when_idle
-                .map_or(node.opts.sync_interval, |limit| limit.min(node.opts.sync_interval))
-                .max(Duration::from_millis(100));
+            let nap = opts.exit_when_idle.map_or(node.opts.sync_interval, |limit| limit.min(node.opts.sync_interval)).max(Duration::from_millis(100));
             tokio::select! {
                 _ = node.news.notified() => {}
                 _ = tokio::time::sleep(nap) => {}

@@ -35,7 +35,6 @@ pub enum RunEnd {
     Failed {
         detail: String,
     },
-    /// We were told to stop.
     Stopped,
 }
 
@@ -51,8 +50,7 @@ pub struct Packaged {
     pub out: String,
 }
 
-/// What travels from one segment to the next besides the photo: the logs
-/// MESA appends to, so the next worker's output continues the same files.
+/// Logs MESA appends to, carried to the next segment so its output continues the same files.
 const CARRIED_LOGS: [&str; 2] = ["LOGS/history.data", "LOGS/profiles.index"];
 /// A checkpoint larger than this is not unpacked.
 const MAX_CHECKPOINT_BYTES: u64 = 4 << 30;
@@ -92,28 +90,19 @@ fn termination_code(log: &str) -> Option<String> {
     })
 }
 
-/// The last few lines of the log, safe to publish: ASCII only, with this
-/// machine's directories replaced by placeholders.
+/// Last log lines, ASCII only with local paths replaced, safe to publish.
 fn failure_detail(cfg: &RunnerConfig, run_dir: &Path, log: &str, exit: &str) -> String {
     let scrubbed = scrub_paths(cfg, run_dir, log);
     let lines: Vec<&str> = scrubbed.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let tail = lines[lines.len().saturating_sub(4)..].join(" | ");
-    let text: String = format!("MESA ended without a termination code ({exit}): {tail}")
-        .chars()
-        .map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '?' })
-        .collect();
+    let text: String = format!("MESA ended without a termination code ({exit}): {tail}").chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '?' }).collect();
     text.chars().take(500).collect()
 }
 
 fn scrub_paths(cfg: &RunnerConfig, run_dir: &Path, text: &str) -> String {
     let mut text = text.to_string();
     let star_dir = cfg.star_exe.parent().unwrap_or(Path::new("/nonexistent"));
-    let places = [
-        (run_dir, "."),
-        (cfg.caches_dir.as_path(), "$MESA_CACHES_DIR"),
-        (cfg.mesa_dir.as_path(), "$MESA_DIR"),
-        (star_dir, "$MESA_BIN"),
-    ];
+    let places = [(run_dir, "."), (cfg.caches_dir.as_path(), "$MESA_CACHES_DIR"), (cfg.mesa_dir.as_path(), "$MESA_DIR"), (star_dir, "$MESA_BIN")];
     for (path, name) in places {
         text = text.replace(&*path.to_string_lossy(), name);
     }
@@ -127,45 +116,30 @@ fn kill_group(pid: u32, signal: i32) {
     }
 }
 
-/// An empty directory to run one model in.
 pub fn fresh_dir(run_dir: &Path) -> Result<()> {
     let _ = std::fs::remove_dir_all(run_dir);
     std::fs::create_dir_all(run_dir).with_context(|| format!("creating {}", run_dir.display()))
 }
 
-/// Run `star` on `inlist` in `run_dir`, which may already hold a starting
-/// model or a checkpoint, until it ends, runs out of time, or `keep_going`
-/// (asked about once a second) says to stop.
-pub async fn run_star(
-    cfg: &RunnerConfig,
-    run_dir: &Path,
-    inlist: &str,
-    max_wall: Duration,
-    mut keep_going: impl FnMut() -> bool,
-) -> Result<Finished> {
+/// Run `star` on `inlist` in `run_dir` until it ends, times out, or `keep_going` (polled once a second) returns false.
+pub async fn run_star(cfg: &RunnerConfig, run_dir: &Path, inlist: &str, max_wall: Duration, mut keep_going: impl FnMut() -> bool) -> Result<Finished> {
     std::fs::create_dir_all(run_dir).with_context(|| format!("creating {}", run_dir.display()))?;
     std::fs::create_dir_all(&cfg.caches_dir)?;
     std::fs::write(run_dir.join("inlist"), inlist)?;
     let log_path = run_dir.join("star.log");
     let log = std::fs::File::create(&log_path)?;
 
-    // The launcher is this program again. Go through /proc so that it is
-    // still found after the file on disk has been replaced by an upgrade.
+    // via /proc so an upgraded binary on disk is still found
     let this_program = Path::new("/proc/self/exe");
     let launcher = if this_program.exists() { this_program.to_path_buf() } else { std::env::current_exe()? };
     let mut command = tokio::process::Command::new(launcher);
-    command
-        .arg("sandbox-exec")
-        .arg("--mode")
-        .arg(&cfg.sandbox)
-        .arg("--max-file-bytes")
-        .arg(cfg.max_run_bytes.to_string());
+    command.arg("sandbox-exec").arg("--mode").arg(&cfg.sandbox).arg("--max-file-bytes").arg(cfg.max_run_bytes.to_string());
     let library_path = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-    let mut read_only: Vec<PathBuf> =
-        ["/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/sys", "/dev"].iter().map(PathBuf::from).collect();
+    let mut read_only: Vec<PathBuf> = ["/usr", "/lib", "/lib64", "/bin", "/etc", "/proc", "/sys", "/dev"].iter().map(PathBuf::from).collect();
     read_only.push(cfg.mesa_dir.clone());
     read_only.extend(cfg.star_exe.parent().map(Path::to_path_buf));
     read_only.extend(std::env::split_paths(&library_path));
+    // empty LD_LIBRARY_PATH gave an empty --ro argument
     for path in read_only.into_iter().filter(|p| !p.as_os_str().is_empty()) {
         command.arg("--ro").arg(path);
     }
@@ -173,20 +147,7 @@ pub async fn run_star(
         command.arg("--rw").arg(path);
     }
     command.arg("--").arg(&cfg.star_exe);
-    command
-        .current_dir(run_dir)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", run_dir)
-        .env("MESA_DIR", &cfg.mesa_dir)
-        .env("MESA_CACHES_DIR", &cfg.caches_dir)
-        .env("OMP_NUM_THREADS", cfg.threads.to_string())
-        .env("LD_LIBRARY_PATH", &library_path)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .process_group(0)
-        .kill_on_drop(true);
+    command.current_dir(run_dir).env_clear().env("PATH", "/usr/bin:/bin").env("HOME", run_dir).env("MESA_DIR", &cfg.mesa_dir).env("MESA_CACHES_DIR", &cfg.caches_dir).env("OMP_NUM_THREADS", cfg.threads.to_string()).env("LD_LIBRARY_PATH", &library_path).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).process_group(0).kill_on_drop(true);
     let mut child = command.spawn().context("starting MESA")?;
     let pid = child.id().context("MESA has no process id")?;
 
@@ -207,9 +168,7 @@ pub async fn run_star(
             let dir = run_dir.to_path_buf();
             let used = tokio::task::spawn_blocking(move || dir_size(&dir)).await?;
             if used > cfg.max_run_bytes {
-                interrupted = Some(RunEnd::Failed {
-                    detail: format!("output exceeded the {} MiB disk limit", cfg.max_run_bytes >> 20),
-                });
+                interrupted = Some(RunEnd::Failed { detail: format!("output exceeded the {} MiB disk limit", cfg.max_run_bytes >> 20) });
             }
         }
         if interrupted.is_some() {
@@ -220,14 +179,11 @@ pub async fn run_star(
             break child.wait().await?;
         }
     };
-    // Anything MESA left running in the background goes too.
+    // reaps anything MESA left running in the background
     kill_group(pid, libc::SIGKILL);
 
     let tail = read_tail(&log_path, LOG_TAIL_BYTES);
-    let sandbox = std::fs::read_to_string(&log_path)
-        .ok()
-        .and_then(|text| text.lines().next().and_then(|l| l.strip_prefix("starsathome sandbox: ")).map(String::from))
-        .unwrap_or_else(|| "unknown".into());
+    let sandbox = std::fs::read_to_string(&log_path).ok().and_then(|text| text.lines().next().and_then(|l| l.strip_prefix("starsathome sandbox: ")).map(String::from)).unwrap_or_else(|| "unknown".into());
     let end = match interrupted {
         Some(end) => end,
         None => match termination_code(&tail) {
@@ -235,21 +191,19 @@ pub async fn run_star(
             None => RunEnd::Failed { detail: failure_detail(cfg, run_dir, &tail, &status.to_string()) },
         },
     };
-    // The log travels to the requester; keep this machine's paths out of it.
+    // the log is published, so scrub this machine's paths
     if let Ok(text) = std::fs::read_to_string(&log_path) {
         let _ = std::fs::write(&log_path, scrub_paths(cfg, run_dir, &text));
     }
     Ok(Finished { end, wall_s: started.elapsed().as_secs_f64(), sandbox })
 }
 
-/// A fingerprint of the science output that is identical on every machine
-/// running the same MESA build, whatever its thread count: the history rows
-/// (without the header block, which records the date) and the final model.
+/// Machine-independent fingerprint of the history rows and the final model, whatever the thread count.
 pub fn output_digest(run_dir: &Path) -> String {
     let mut hasher = Sha256::new();
     match std::fs::read(run_dir.join("LOGS/history.data")) {
         Ok(history) => {
-            // Skip the header block: everything up to the first blank line.
+            // the header block records the date
             let mut lines = history.split(|b| *b == b'\n');
             for line in lines.by_ref() {
                 if line.iter().all(u8::is_ascii_whitespace) {
@@ -287,7 +241,7 @@ fn add_tree(tar: &mut tar::Builder<impl std::io::Write>, path: &Path, name: &str
             add_tree(tar, &path.join(&child), &child_name)?;
         }
     }
-    // Anything else (links, devices) is left out on purpose.
+    // links and devices are left out on purpose
     Ok(())
 }
 
@@ -319,8 +273,7 @@ pub fn package(run_dir: &Path, meta: &serde_json::Value, store: &PieceStore) -> 
     Ok(Packaged { archive: archive?, out })
 }
 
-/// Pack what the next segment needs: the photo MESA wrote when it stopped
-/// and the logs it will append to.
+/// Pack the stop photo and the carried logs for the next segment.
 pub fn package_checkpoint(run_dir: &Path, store: &PieceStore) -> Result<ObjectRef> {
     if !run_dir.join(SEGMENT_PHOTO).is_file() {
         bail!("MESA left no photo to carry on from");
@@ -335,9 +288,7 @@ pub fn package_checkpoint(run_dir: &Path, store: &PieceStore) -> Result<ObjectRe
     object
 }
 
-/// Lay a checkpoint out in a fresh run directory so that MESA restarts from
-/// it. The archive was made on another volunteer's machine, so only the
-/// files a checkpoint consists of are taken from it.
+/// Lays a checkpoint out in a fresh run directory, taking only checkpoint files from the untrusted archive.
 pub fn unpack_checkpoint(archive: &Path, run_dir: &Path) -> Result<()> {
     let mut tar = tar::Archive::new(std::fs::File::open(archive)?);
     let mut total = 0u64;
@@ -365,16 +316,14 @@ pub fn unpack_checkpoint(archive: &Path, run_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The number of the last model a finished run computed.
 pub fn model_reached(run_dir: &Path) -> Option<u64> {
-    // MESA writes a history row for the last model whenever it stops normally.
+    // MESA writes a history row for the last model on a normal stop
     let history = read_tail(&run_dir.join("LOGS/history.data"), 256 * 1024);
     let last = history.lines().rev().find(|line| !line.trim().is_empty())?;
     last.split_whitespace().next()?.parse().ok()
 }
 
-/// The model number stored in a MESA 26.04 photo: a 32-bit integer in the
-/// first record, after the version and the sizes that precede it.
+/// Model number stored in a MESA 26.04 photo, a 32-bit integer in the first record.
 pub fn photo_model_number(photo: &Path) -> Option<u64> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(photo).ok()?;
@@ -384,16 +333,11 @@ pub fn photo_model_number(photo: &Path) -> Option<u64> {
     u64::try_from(i32::from_le_bytes(raw)).ok()
 }
 
-/// The reference model every worker runs before taking work: a solar-mass
-/// star from MESA's own zero-age main sequence for a few steps. It proves
-/// MESA works here and, because output is bit-reproducible, that this build
-/// matches the network's.
+/// Reference run every worker does before taking work; bit-reproducible output proves this MESA build matches the network's.
 pub fn selftest_inlist() -> String {
     use crate::spec::{AxisVar, BatchSpec};
     use std::collections::BTreeMap;
-    let table = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
-    };
+    let table = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
     let spec = BatchSpec {
         name: "selftest".into(),
         description: String::new(),
@@ -402,10 +346,7 @@ pub fn selftest_inlist() -> String {
         replication: 1,
         checkpoint_every: 0,
         start: None,
-        base: BTreeMap::from([
-            ("kap".to_string(), table(&[("zbase", "0.02d0")])),
-            ("controls".to_string(), table(&[("initial_z", "0.02d0"), ("max_model_number", "5")])),
-        ]),
+        base: BTreeMap::from([("kap".to_string(), table(&[("zbase", "0.02d0")])), ("controls".to_string(), table(&[("initial_z", "0.02d0"), ("max_model_number", "5")]))]),
         axes: vec![vec![AxisVar { ns: "controls".into(), name: "initial_mass".into(), values: vec!["1.0d0".into()] }]],
     };
     spec.render_inlist(0, &spec.first_plan(0))
@@ -422,9 +363,7 @@ pub async fn selftest(cfg: &RunnerConfig) -> Result<SelfTest> {
     fresh_dir(&run_dir)?;
     let finished = run_star(cfg, &run_dir, &selftest_inlist(), Duration::from_secs(3600), || true).await?;
     let result = match &finished.end {
-        RunEnd::Done { code } if code == "max_model_number" => {
-            Ok(SelfTest { out: output_digest(&run_dir), sandbox: finished.sandbox.clone(), wall_s: finished.wall_s })
-        }
+        RunEnd::Done { code } if code == "max_model_number" => Ok(SelfTest { out: output_digest(&run_dir), sandbox: finished.sandbox.clone(), wall_s: finished.wall_s }),
         RunEnd::Done { code } => Err(format!("it stopped with {code} instead of max_model_number")),
         RunEnd::Failed { detail } => Err(detail.clone()),
         RunEnd::TimedOut | RunEnd::Stopped => Err("it did not finish".to_string()),
@@ -453,11 +392,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("LOGS")).unwrap();
         let write = |header: &str, rows: &str| {
-            std::fs::write(
-                dir.path().join("LOGS/history.data"),
-                format!("1 2\nversion date\n{header}\n\n1 2\nmodel age\n{rows}"),
-            )
-            .unwrap();
+            std::fs::write(dir.path().join("LOGS/history.data"), format!("1 2\nversion date\n{header}\n\n1 2\nmodel age\n{rows}")).unwrap();
             output_digest(dir.path())
         };
         let base = write("r26 20261127", "1 0.0\n2 1.5\n");
@@ -484,8 +419,7 @@ mod tests {
         store.assemble(&packed.archive, &joined).unwrap();
         let file = std::fs::File::open(&joined).unwrap();
         let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
-        let mut names: Vec<String> =
-            archive.entries().unwrap().map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<String> = archive.entries().unwrap().map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["LOGS", "LOGS/history.data", "inlist", "task.json"]);
         assert_eq!(packed.out, output_digest(&run));
@@ -515,19 +449,12 @@ mod tests {
         fresh_dir(&next).unwrap();
         unpack_checkpoint(&archive, &next).unwrap();
         assert_eq!(std::fs::read(next.join(RESTART_PHOTO)).unwrap(), photo);
-        assert_eq!(
-            std::fs::read(next.join("LOGS/history.data")).unwrap(),
-            std::fs::read(run.join("LOGS/history.data")).unwrap()
-        );
-        let mut names: Vec<String> = std::fs::read_dir(next.join("LOGS"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
+        assert_eq!(std::fs::read(next.join("LOGS/history.data")).unwrap(), std::fs::read(run.join("LOGS/history.data")).unwrap());
+        let mut names: Vec<String> = std::fs::read_dir(next.join("LOGS")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         names.sort();
         assert_eq!(names, ["history.data", "profiles.index"]);
         assert!(!next.join("final.mod").exists() && !next.join(SEGMENT_PHOTO).exists());
 
-        // An archive of anything else is not a checkpoint.
         let stray = dir.path().join("stray.tar");
         write_tar(std::fs::File::create(&stray).unwrap(), &run, &["final.mod"]).unwrap();
         assert!(unpack_checkpoint(&stray, &next).is_err());

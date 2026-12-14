@@ -1,16 +1,4 @@
-//! The control catalog: what a requester may put in an inlist.
-//!
-//! Requesters may set any control that ships with MESA. Two things keep that
-//! safe on a volunteer's machine:
-//!
-//! * every value must be one of three strict token forms (a logical, a
-//!   number, or a quoted string of plain characters with no path separators),
-//!   so an inlist can only name files by bare name; and
-//! * a small set of controls is off limits: the ones that read other files,
-//!   choose where output goes, need `run_star_extras`, or drive graphics.
-//!
-//! The catalog is generated from MESA's own `*.defaults` files by
-//! `starsathome-node catalog` and committed, so it can be reviewed like code.
+//! Catalog of MESA controls a requester may set in an inlist, plus the deny-list policy.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
@@ -68,17 +56,8 @@ pub const MANAGED: &[(&str, &str, &str)] = &[
 ];
 
 /// String controls that name a data table shipped inside MESA.
-const TABLE_SELECTORS: &[&str] = &[
-    "zams_filename",
-    "aesopus_filename",
-    "jina_reaclib_filename",
-    "chem_isotopes_filename",
-    "kap_file_prefix",
-    "eosdt_file_prefix",
-    "ionization_file_prefix",
-];
+const TABLE_SELECTORS: &[&str] = &["zams_filename", "aesopus_filename", "jina_reaclib_filename", "chem_isotopes_filename", "kap_file_prefix", "eosdt_file_prefix", "ionization_file_prefix"];
 
-/// Decide whether requesters may set a control. Returns the reason if not.
 fn deny_reason(namelist: &str, name: &str, kind: Kind) -> Option<&'static str> {
     if MANAGED.iter().any(|(ns, n, _)| *ns == namelist && *n == name) {
         return Some("set by the worker so results always have the same layout");
@@ -90,9 +69,7 @@ fn deny_reason(namelist: &str, name: &str, kind: Kind) -> Option<&'static str> {
         return Some("needs a run_star_extras hook, which is not supported");
     }
     let hook_only = ["x_ctrl", "x_integer_ctrl", "x_logical_ctrl", "x_character_ctrl"];
-    let is_module_ctrl = (name.starts_with("eos_") || name.starts_with("kap_")) && name.ends_with("_ctrl")
-        || name == "eos_ctrl"
-        || name == "kap_ctrl";
+    let is_module_ctrl = (name.starts_with("eos_") || name.starts_with("kap_")) && name.ends_with("_ctrl") || name == "eos_ctrl" || name == "kap_ctrl";
     if hook_only.contains(&name) || is_module_ctrl || name.starts_with("extras_") {
         return Some("only read by run_star_extras or other hooks, which are not supported");
     }
@@ -103,24 +80,9 @@ fn deny_reason(namelist: &str, name: &str, kind: Kind) -> Option<&'static str> {
         return Some("photos are not kept; models cannot be restarted yet");
     }
     if kind == Kind::Text && !TABLE_SELECTORS.contains(&name) {
-        let output_names = [
-            "profiles_index_name",
-            "star_history_name",
-            "star_history_header_name",
-            "fgong_header",
-            "rate_cache_suffix",
-            "stop_if_this_file_exists",
-        ];
-        let path_like = name.ends_with("_dir")
-            || name.ends_with("_directory")
-            || name.ends_with("_path")
-            || name.ends_with("_file")
-            || name.starts_with("file_")
-            || name.contains("filename")
-            || name.starts_with("format_")
-            || (name.ends_with("_format") && name != "pulse_data_format")
-            || (name.contains("_data_") && (name.ends_with("_prefix") || name.ends_with("_suffix")))
-            || output_names.contains(&name);
+        let output_names = ["profiles_index_name", "star_history_name", "star_history_header_name", "fgong_header", "rate_cache_suffix", "stop_if_this_file_exists"];
+        let path_like =
+            name.ends_with("_dir") || name.ends_with("_directory") || name.ends_with("_path") || name.ends_with("_file") || name.starts_with("file_") || name.contains("filename") || name.starts_with("format_") || (name.ends_with("_format") && name != "pulse_data_format") || (name.contains("_data_") && (name.ends_with("_prefix") || name.ends_with("_suffix"))) || output_names.contains(&name);
         if path_like {
             return Some("file locations and output formats are fixed on workers");
         }
@@ -162,7 +124,6 @@ fn is_number(token: &str) -> bool {
     i == bytes.len()
 }
 
-/// Classify a value token, or `None` if it is not in one of the allowed forms.
 pub fn token_kind(token: &str) -> Option<Kind> {
     if token.eq_ignore_ascii_case(".true.") || token.eq_ignore_ascii_case(".false.") {
         return Some(Kind::Logical);
@@ -189,8 +150,7 @@ pub fn base_name(name: &str) -> Option<&str> {
     if let Some(index) = index {
         let inner = index.strip_prefix('(')?.strip_suffix(')')?;
         let parts: Vec<&str> = inner.split(',').collect();
-        let ok = parts.len() <= 2
-            && parts.iter().all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()));
+        let ok = parts.len() <= 2 && parts.iter().all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()));
         if !ok {
             return None;
         }
@@ -215,16 +175,12 @@ impl Catalog {
         let mesa = doc["mesa"].as_str().context("catalog has no MESA version")?.to_string();
         let mut lists = HashMap::new();
         for namelist in NAMELISTS {
-            let table = doc["namelists"][namelist]
-                .as_object()
-                .with_context(|| format!("catalog has no {namelist} namelist"))?;
+            let table = doc["namelists"][namelist].as_object().with_context(|| format!("catalog has no {namelist} namelist"))?;
             let mut entries = HashMap::new();
             for (name, value) in table {
                 let (code, denied) = match value {
                     Value::String(code) => (code.as_str(), None),
-                    Value::Array(parts) if parts.len() == 2 => {
-                        (parts[0].as_str().unwrap_or(""), Some(parts[1].as_str().unwrap_or("not allowed").to_string()))
-                    }
+                    Value::Array(parts) if parts.len() == 2 => (parts[0].as_str().unwrap_or(""), Some(parts[1].as_str().unwrap_or("not allowed").to_string())),
                     _ => bail!("catalog entry {namelist}.{name} is malformed"),
                 };
                 let kind = match code {
@@ -244,7 +200,6 @@ impl Catalog {
         self.lists.get(namelist)?.get(base_name(name)?)
     }
 
-    /// Check one `name = token` assignment a requester wants to make.
     pub fn check(&self, namelist: &str, name: &str, token: &str) -> Result<(), String> {
         let label = format!("{namelist}.{name}");
         if !NAMELISTS.contains(&namelist) {
@@ -260,10 +215,7 @@ impl Catalog {
             return Err(format!("{label}: cannot be set ({reason})"));
         }
         match token_kind(token) {
-            None => Err(format!(
-                "{label} = {token}: values must be .true./.false., a number, or a quoted string of \
-                 letters, digits, spaces and _ . + - (no path separators)"
-            )),
+            None => Err(format!("{label} = {token}: values must be .true./.false., a number, or a quoted string of letters, digits, spaces and _ . + - (no path separators)")),
             Some(kind) if kind != entry.kind => Err(format!("{label} = {token}: expected {}", entry.kind.describe())),
             Some(_) => Ok(()),
         }
@@ -322,14 +274,8 @@ fn parse_defaults(text: &str, origin: &str) -> Result<Vec<(String, Kind)>> {
     Ok(found)
 }
 
-/// Build the catalog document from a MESA source tree.
 pub fn build_catalog(mesa_dir: &Path, version: &str) -> Result<Value> {
-    let files = [
-        ("star_job", "star/defaults/star_job.defaults"),
-        ("eos", "eos/defaults/eos.defaults"),
-        ("kap", "kap/defaults/kap.defaults"),
-        ("controls", "star/defaults/controls.defaults"),
-    ];
+    let files = [("star_job", "star/defaults/star_job.defaults"), ("eos", "eos/defaults/eos.defaults"), ("kap", "kap/defaults/kap.defaults"), ("controls", "star/defaults/controls.defaults")];
     let mut namelists = Map::new();
     for (namelist, relative) in files {
         let path = mesa_dir.join(relative);
@@ -378,32 +324,7 @@ mod tests {
         for ok in ["'Dutch'", "''", "'de Jager'", "'pp_extras.net'", "'OP_a09_nans_removed_by_hand'"] {
             assert_eq!(token_kind(ok), Some(Kind::Text), "{ok}");
         }
-        for bad in [
-            "",
-            "true",
-            ".true",
-            "1d",
-            "1e+",
-            "--1",
-            "1.2.3",
-            "0x10",
-            "1,2",
-            "3*0.0",
-            "nan",
-            "'a/b'",
-            "'../x'",
-            "'..'",
-            "'a'b'",
-            "\"x\"",
-            "'x",
-            "x'",
-            "'$HOME'",
-            "'a;b'",
-            "'a\nb'",
-            "'/etc/passwd'",
-            "'a\\b'",
-            "'caf\u{e9}'",
-        ] {
+        for bad in ["", "true", ".true", "1d", "1e+", "--1", "1.2.3", "0x10", "1,2", "3*0.0", "nan", "'a/b'", "'../x'", "'..'", "'a'b'", "\"x\"", "'x", "x'", "'$HOME'", "'a;b'", "'a\nb'", "'/etc/passwd'", "'a\\b'", "'caf\u{e9}'"] {
             assert_eq!(token_kind(bad), None, "{bad:?}");
         }
         assert_eq!(token_kind(&format!("'{}'", "a".repeat(65))), None);
@@ -478,8 +399,7 @@ mod tests {
 
     #[test]
     fn every_string_control_is_either_allowed_by_choice_or_denied() {
-        // Guards the policy when MESA adds controls: anything that looks like
-        // a location must be denied unless it is a known table selector.
+        // guards the policy when MESA adds new location-like controls
         let cat = Catalog::embedded();
         for namelist in NAMELISTS {
             for (name, entry) in &cat.lists[namelist] {
@@ -506,14 +426,7 @@ mod tests {
     fn defaults_files_parse() {
         let text = "      ! comment = 1\n    initial_mass = 1 ! in Msun\n\n   name(:) = 'a ! b'\n flag = .false.\n";
         let got = parse_defaults(text, "t").unwrap();
-        assert_eq!(
-            got,
-            vec![
-                ("initial_mass".to_string(), Kind::Number),
-                ("name".to_string(), Kind::Text),
-                ("flag".to_string(), Kind::Logical),
-            ]
-        );
+        assert_eq!(got, vec![("initial_mass".to_string(), Kind::Number), ("name".to_string(), Kind::Text), ("flag".to_string(), Kind::Logical),]);
         assert!(parse_defaults("x = [1,2]\n", "t").is_err());
         assert!(parse_defaults("just words\n", "t").is_err());
     }
