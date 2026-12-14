@@ -27,7 +27,6 @@ We can then join the network by spinning up the container using the join code: s
 podman run -d --name <container_nickname> --restart unless-stopped \
     -e STARSATHOME_JOIN=sahnet_... \
     -e STARSATHOME_NAME="<node_nickname>" \
-    -e STARSATHOME_ACCOUNT=... \ 
     -e STARSATHOME_THREADS=4 \
     -v starsathome:/var/lib/starsathome \
     -v sidequest-caches:/var/lib/starsathome/caches \
